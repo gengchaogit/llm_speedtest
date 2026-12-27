@@ -8350,10 +8350,22 @@
             );
         }
 
-        function hasTimingWarning(warnings) {
+        function isSerializedCorrectionWarning(warnings) {
+            const correctedReasons = ['prefill_slots_serialized', 'decode_slots_serialized', 'non_streaming_parallelism_adjusted'];
             return Array.isArray(warnings) && warnings.some(warning =>
                 warning?.type === 'api_timing_mismatch'
-                || warning?.reason === 'llamacpp_limited_parallel_slots'
+                && correctedReasons.includes(String(warning?.reason || ''))
+            );
+        }
+
+        function hasTimingWarning(warnings) {
+            const correctedReasons = ['prefill_slots_serialized', 'decode_slots_serialized', 'non_streaming_parallelism_adjusted'];
+            return Array.isArray(warnings) && warnings.some(warning =>
+                warning?.reason === 'llamacpp_limited_parallel_slots'
+                || (
+                    warning?.type === 'api_timing_mismatch'
+                    && !correctedReasons.includes(String(warning?.reason || ''))
+                )
             );
         }
 
@@ -8413,6 +8425,23 @@
                     reason: isEn 
                         ? 'API/timing anomaly reported. This benchmark has been calculated or estimated locally.'
                         : 'API/timing 统计异常，本记录已按本地测量或本地估算处理。'
+                };
+            }
+
+            const isSerializedCorrected = (
+                prefillSource === 'client_prefill_serialized'
+                || prefillSource === 'server_parallelism_adjusted'
+                || decodeSource === 'client_decode_serialized'
+                || isSerializedCorrectionWarning(point?.token_warnings)
+                || isSerializedCorrectionWarning(point?.tokenWarnings)
+            );
+            if (isSerializedCorrected) {
+                return {
+                    level: 'info',
+                    label: isEn ? 'Wall-Clock Corrected' : '已按壁钟修正',
+                    reason: isEn
+                        ? 'Concurrent prefill/decode serialization detected and already corrected to client wall-clock timing.'
+                        : '检测到多并发 Prefill/Decode 串行或受限并行，已自动按客户端壁钟时间修正。'
                 };
             }
 
@@ -10972,7 +11001,7 @@
             sortedData.forEach(point => {
                 point.anomaly_info = detectPointAnomaly(point, row);
             });
-            const anomalyPoints = sortedData.filter(point => point.anomaly_info);
+            const anomalyPoints = sortedData.filter(point => point.anomaly_info && point.anomaly_info.level !== 'info');
             const strongAnomalyCount = anomalyPoints.filter(point => point.anomaly_info.level === 'strong').length;
             const suspectAnomalyCount = anomalyPoints.length - strongAnomalyCount;
             const anomalySummaryParts = [];
@@ -11046,13 +11075,51 @@
                     statusStr = `<span style="color:#98c379;">${r.successful}/${r.concurrency} ${isEn ? 'concurrent success' : '并发成功'}</span>`;
                 }
                 const anomalyInfo = r.anomaly_info;
+                const isInfoCorrection = anomalyInfo && anomalyInfo.level === 'info';
                 const anomalyBadge = anomalyInfo
-                    ? `<span class="anomaly-badge ${anomalyInfo.level === 'strong' ? 'strong' : ''}">${escapeHtml(anomalyInfo.label)}</span>`
+                    ? (isInfoCorrection
+                        ? `<span style="display:inline-block; margin-left:6px; padding:1px 6px; border-radius:4px; font-size:11px; border:1px solid rgba(97,175,239,0.55); background:rgba(97,175,239,0.12); color:var(--accent-blue);">${escapeHtml(anomalyInfo.label)}</span>`
+                        : `<span class="anomaly-badge ${anomalyInfo.level === 'strong' ? 'strong' : ''}">${escapeHtml(anomalyInfo.label)}</span>`)
                     : '';
                 const anomalyNote = anomalyInfo
-                    ? `<span class="anomaly-note">${escapeHtml(anomalyInfo.reason)}</span>`
+                    ? (isInfoCorrection
+                        ? `<span style="display:block; margin-top:3px; font-size:11px; color:var(--text-muted);">${escapeHtml(anomalyInfo.reason)}</span>`
+                        : `<span class="anomaly-note">${escapeHtml(anomalyInfo.reason)}</span>`)
                     : '';
-                const anomalyRowClass = anomalyInfo ? ' class="anomaly-row"' : '';
+                const anomalyRowClass = (anomalyInfo && !isInfoCorrection) ? ' class="anomaly-row"' : '';
+
+                const ptLocal = r.local_calculation || r.localCalculation || {};
+                const ptPrefillSrc = String(r.aggregate_prefill_source ?? r.aggregatePrefillSource ?? ptLocal.prefill_source ?? ptLocal.prefillSource ?? '').toLowerCase();
+                const ptCachePct = toFiniteNumber(r.prompt_cache_hit_pct ?? r.promptCacheHitPct ?? ptLocal.prompt_cache_hit_pct ?? ptLocal.promptCacheHitPct);
+                const ptEffPrefill = toFiniteNumber(r.effective_prefill_speed ?? r.effectivePrefillSpeed ?? ptLocal.effective_prefill_speed ?? ptLocal.effectivePrefillSpeed);
+                const ptPurePrefill = toFiniteNumber(r.pure_compute_prefill_speed ?? r.pureComputePrefillSpeed ?? ptLocal.pure_compute_prefill_speed ?? ptLocal.pureComputePrefillSpeed);
+                const ptSteadyDecode = toFiniteNumber(r.steady_decode_speed ?? r.steadyDecodeSpeed ?? ptLocal.steady_decode_speed ?? ptLocal.steadyDecodeSpeed);
+                const ptOverlapPct = toFiniteNumber(r.prefill_decode_overlap_pct ?? r.prefillDecodeOverlapPct ?? ptLocal.prefill_decode_overlap_pct ?? ptLocal.prefillDecodeOverlapPct);
+
+                const prefillSubParts = [];
+                if (ptCachePct !== null && ptCachePct > 0) {
+                    const effPart = (ptEffPrefill !== null && ptEffPrefill > 0)
+                        ? ` · ${isEn ? 'Eff' : '有效'} ${ptEffPrefill.toFixed(1)}`
+                        : '';
+                    prefillSubParts.push(`Cache ${ptCachePct.toFixed(1)}%${effPart}`);
+                }
+                if (ptPurePrefill !== null && ptPurePrefill > 0 && ptPrefillSrc === 'client_prefill_serialized') {
+                    prefillSubParts.push(`${isEn ? 'Compute' : '纯算'} ${ptPurePrefill.toFixed(1)}`);
+                }
+                const prefillSubHtml = prefillSubParts.length > 0
+                    ? `<div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escapeHtml(prefillSubParts.join(' · '))}</div>`
+                    : '';
+
+                const decodeSubParts = [];
+                if (ptSteadyDecode !== null && ptSteadyDecode > 0) {
+                    decodeSubParts.push(`${isEn ? 'Steady' : '稳态'} ${ptSteadyDecode.toFixed(1)}`);
+                }
+                if (ptOverlapPct !== null && ptOverlapPct > 0) {
+                    decodeSubParts.push(`${isEn ? 'Overlap' : 'P/D重叠'} ${ptOverlapPct.toFixed(1)}%`);
+                }
+                const decodeSubHtml = decodeSubParts.length > 0
+                    ? `<div style="font-size:11px; color:var(--text-muted); margin-top:2px;">${escapeHtml(decodeSubParts.join(' · '))}</div>`
+                    : '';
 
                 tableHtml += `
                     <tr${anomalyRowClass} style="border-bottom:1px solid var(--border-color);">
@@ -11060,8 +11127,8 @@
                         <td style="padding:10px;">${r.prompt_length ?? 'N/A'}</td>
                         <td style="padding:10px;">${ttft}</td>
                         <td style="padding:10px;">${itl}</td>
-                        <td style="padding:10px;">${pSpeed}</td>
-                        <td style="padding:10px;">${dSpeed}</td>
+                        <td style="padding:10px;">${pSpeed}${prefillSubHtml}</td>
+                        <td style="padding:10px;">${dSpeed}${decodeSubHtml}</td>
                         <td style="padding:10px;">${statusStr}${anomalyBadge}${anomalyNote}</td>
                     </tr>
                 `;
