@@ -21,6 +21,11 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, field_validator
 import httpx
+try:
+    import h2 as _h2  # noqa: F401
+    HTTP2_AVAILABLE = True
+except ImportError:
+    HTTP2_AVAILABLE = False
 from slowapi import Limiter, _rate_limit_exceeded_handler
 from slowapi.util import get_remote_address
 from slowapi.errors import RateLimitExceeded
@@ -126,7 +131,7 @@ def redact_sensitive_text(text: str) -> str:
 
 
 def resolve_model_catalog_endpoint(api_url: str) -> tuple[Optional[str], bool]:
-    """Resolve a chat endpoint into its corresponding model-list endpoint."""
+    """Resolve a chat endpoint or base URL into its corresponding model-list endpoint."""
     if not api_url:
         return None, False
 
@@ -135,10 +140,15 @@ def resolve_model_catalog_endpoint(api_url: str) -> tuple[Optional[str], bool]:
         return normalized[:-len("/v1/chat/completions")] + "/v1/models", False
     if normalized.endswith("/v1/models"):
         return normalized, False
+    if normalized.endswith("/v1"):
+        return normalized + "/models", False
     if normalized.endswith("/api/chat"):
         return normalized[:-len("/api/chat")] + "/api/tags", True
     if normalized.endswith("/api/tags"):
         return normalized, True
+    parsed = urlparse(normalized)
+    if parsed.scheme in ("http", "https") and parsed.netloc and parsed.path in ("", "/"):
+        return f"{parsed.scheme}://{parsed.netloc}/v1/models", False
     return None, False
 
 @app.get("/")
@@ -1536,16 +1546,30 @@ def calculate_effective_concurrency(
 
         is_limited = (
             max_r < concurrency
-            or mean_r < concurrency * 0.95
             or mean_q > 0.05
             or max_q > 0
+            or (mean_r < concurrency * 0.80 and telemetry_summary.get("sample_count", 0) >= 4)
         )
         if is_limited:
-            effective_x = max(1, int(round(mean_r)))
+            effective_x = min(concurrency, max(1, int(round(mean_r))))
+            if effective_x >= concurrency:
+                # Never emit nonsensical "(N/N)*" when capacity is limited by queueing or short-burst tail drain
+                if max_q > 0 or max_r < concurrency:
+                    effective_x = max(1, concurrency - 1)
+                else:
+                    return {
+                        "label": f"{concurrency}/{concurrency}",
+                        "effective_concurrency": float(concurrency),
+                        "effective_ratio": 1.0,
+                        "is_capacity_limited": False,
+                        "source": "prometheus_telemetry",
+                        "mean_running": mean_r,
+                        "mean_queue": mean_q,
+                    }
             return {
                 "label": f"({effective_x}/{concurrency})*",
                 "effective_concurrency": float(effective_x),
-                "effective_ratio": round(mean_r / concurrency, 3),
+                "effective_ratio": round(min(1.0, mean_r / concurrency), 3),
                 "is_capacity_limited": True,
                 "source": "prometheus_telemetry",
                 "mean_running": mean_r,
@@ -1677,11 +1701,21 @@ def _pick_best_token_value(*values: Any) -> Optional[int]:
 def extract_usage_token_stats(usage: Dict[str, Any]) -> Dict[str, Optional[int]]:
     completion_details = usage.get("completion_tokens_details") or {}
     output_details = usage.get("output_tokens_details") or {}
+    prompt_details = usage.get("prompt_tokens_details") or {}
 
     prompt_tokens = _pick_best_token_value(
         usage.get("prompt_tokens"),
         usage.get("input_tokens"),
         usage.get("prompt_eval_count"),
+    )
+    cached_tokens = _pick_best_token_value(
+        prompt_details.get("cached_tokens"),
+        usage.get("prompt_cache_hit_tokens"),
+        usage.get("cached_tokens"),
+    )
+    cache_miss_tokens = _pick_best_token_value(
+        usage.get("prompt_cache_miss_tokens"),
+        prompt_details.get("uncached_tokens"),
     )
     completion_tokens = _pick_best_token_value(
         usage.get("completion_tokens"),
@@ -1719,13 +1753,41 @@ def extract_usage_token_stats(usage: Dict[str, Any]) -> Dict[str, Optional[int]]
     elif prompt_tokens is not None and total_tokens is not None and total_tokens >= prompt_tokens:
         output_tokens = total_tokens - prompt_tokens
 
+    uncached_prompt_tokens = None
+    if cache_miss_tokens is not None and prompt_tokens is not None:
+        uncached_prompt_tokens = min(prompt_tokens, max(0, cache_miss_tokens))
+    elif prompt_tokens is not None and cached_tokens is not None:
+        uncached_prompt_tokens = max(0, prompt_tokens - min(prompt_tokens, max(0, cached_tokens)))
+    elif prompt_tokens is not None:
+        uncached_prompt_tokens = prompt_tokens
+
     return {
         "prompt_tokens": prompt_tokens,
+        "cached_tokens": cached_tokens,
+        "uncached_prompt_tokens": uncached_prompt_tokens,
         "completion_tokens": completion_tokens,
         "reasoning_tokens": reasoning_tokens,
         "output_tokens": output_tokens,
         "total_tokens": total_tokens,
     }
+
+
+def safe_subtract_network_latency_ms(
+    raw_time_ms: float,
+    network_latency_ms: float,
+    max_rtt_ratio: float = 0.8,
+) -> tuple[float, float, bool]:
+    """Subtract RTT only when it is strictly smaller than the measured duration.
+
+    Returns (adjusted_ms, applied_rtt_ms, skipped).
+    """
+    raw = max(float(raw_time_ms or 0.0), 1.0)
+    rtt = float(network_latency_ms or 0.0)
+    if rtt <= 0.0:
+        return raw, 0.0, False
+    if rtt >= raw * max_rtt_ratio:
+        return raw, 0.0, True
+    return max(raw - rtt, 1.0), rtt, False
 
 
 def calculate_dynamic_timeout(prompt_length: int, base_timeout: int) -> int:
@@ -1743,10 +1805,12 @@ def calculate_dynamic_timeout(prompt_length: int, base_timeout: int) -> int:
     - 128K (65K*2): 60分钟
     - 256K (65K*4): 120分钟
 
-    对于 >= 1K tokens: 按比例动态计算
+    对于 >= 1K tokens: 按比例动态计算，且不低于配置的base_timeout
     对于 < 1K tokens: 使用配置的base_timeout
     """
     import math
+
+    base_timeout_int = max(int(base_timeout or 0), 1000)
 
     # 基准点：65K tokens = 30分钟
     REFERENCE_TOKENS = 65536
@@ -1754,23 +1818,19 @@ def calculate_dynamic_timeout(prompt_length: int, base_timeout: int) -> int:
 
     if prompt_length >= 1024:  # >= 1K tokens
         if prompt_length <= REFERENCE_TOKENS:
-            # 1K - 65K: 线性计算
-            # timeout = (prompt_length / 65536) * 30分钟
-            calculated_timeout = int((prompt_length / REFERENCE_TOKENS) * REFERENCE_TIME_MS)
+            calculated_timeout = max(base_timeout_int, int((prompt_length / REFERENCE_TOKENS) * REFERENCE_TIME_MS))
             print(f"[Timeout] Prompt长度 {prompt_length} -> 动态超时: {calculated_timeout}ms ({calculated_timeout/1000:.1f}秒 / {calculated_timeout/60000:.2f}分钟)", flush=True)
             return calculated_timeout
         else:
-            # > 65K: 按2的幂次翻倍
             ratio = prompt_length / REFERENCE_TOKENS
             power = math.ceil(math.log2(ratio))
             timeout_multiplier = 2 ** power
-            calculated_timeout = int(REFERENCE_TIME_MS * timeout_multiplier)
+            calculated_timeout = max(base_timeout_int, int(REFERENCE_TIME_MS * timeout_multiplier))
             print(f"[Timeout] Prompt长度 {prompt_length} -> 动态超时: {calculated_timeout}ms ({calculated_timeout/60000:.1f}分钟)", flush=True)
             return calculated_timeout
     else:
-        # < 1K tokens: 使用配置的超时
-        print(f"[Timeout] Prompt长度 {prompt_length} -> 使用配置超时: {base_timeout}ms", flush=True)
-        return base_timeout
+        print(f"[Timeout] Prompt长度 {prompt_length} -> 使用配置超时: {base_timeout_int}ms", flush=True)
+        return base_timeout_int
 
 
 DEFAULT_SYSTEM_PROMPT = "You are a helpful assistant."
@@ -2113,48 +2173,124 @@ def estimate_prompt_tokens_for_messages(prompt_text: str, system_prompt: str = D
     return max(1, total_tokens)
 
 
-def build_prompt_calibration(prompt_text: str, actual_prompt_tokens: Optional[int]) -> Optional[Dict[str, Any]]:
+def build_prompt_calibration(
+    prompt_text: str,
+    actual_prompt_tokens: Optional[int],
+    task_type: str = "general",
+) -> Optional[Dict[str, Any]]:
     """Build a one-sample calibration from warmup usage, when the provider returns it."""
     if not _has_positive_number(actual_prompt_tokens):
         return None
 
-    estimated_prompt_tokens = estimate_prompt_tokens_for_messages(prompt_text)
-    token_offset = int(actual_prompt_tokens) - estimated_prompt_tokens
-    token_ratio = int(actual_prompt_tokens) / max(estimated_prompt_tokens, 1)
+    system_prompt = get_system_prompt_for_task(task_type)
+    estimated_prompt_tokens = estimate_prompt_tokens_for_messages(prompt_text, system_prompt=system_prompt)
+    actual_int = int(actual_prompt_tokens)
+    token_offset = actual_int - estimated_prompt_tokens
+    token_ratio = actual_int / max(estimated_prompt_tokens, 1)
     return {
         "source": "warmup_usage",
+        "task_type": task_type,
         "estimated_prompt_tokens": estimated_prompt_tokens,
-        "actual_prompt_tokens": int(actual_prompt_tokens),
+        "actual_prompt_tokens": actual_int,
         "token_offset": token_offset,
+        "token_scale": 1.0,
         "token_ratio": token_ratio,
     }
 
 
+def update_prompt_calibration_from_step(
+    calibration: Optional[Dict[str, Any]],
+    local_estimated_prompt_tokens: Optional[int],
+    actual_prompt_tokens: Optional[int],
+    task_type: str = "general",
+) -> Optional[Dict[str, Any]]:
+    """Fit a two-point affine calibration (actual ~= scale * local_est + offset) using warmup + latest step."""
+    if not (_has_positive_number(local_estimated_prompt_tokens) and _has_positive_number(actual_prompt_tokens)):
+        return calibration
+
+    x2 = float(local_estimated_prompt_tokens)
+    y2 = float(actual_prompt_tokens)
+
+    if not calibration or not _has_positive_number(calibration.get("estimated_prompt_tokens")) or not _has_positive_number(calibration.get("actual_prompt_tokens")):
+        return {
+            "source": "step_usage",
+            "task_type": task_type,
+            "estimated_prompt_tokens": int(round(x2)),
+            "actual_prompt_tokens": int(round(y2)),
+            "token_offset": int(round(y2 - x2)),
+            "token_scale": 1.0,
+            "token_ratio": y2 / max(x2, 1.0),
+        }
+
+    x1 = float(calibration["estimated_prompt_tokens"])
+    y1 = float(calibration["actual_prompt_tokens"])
+    dx = x2 - x1
+
+    if dx >= 256.0:
+        raw_scale = (y2 - y1) / dx
+        if 0.5 <= raw_scale <= 2.5:
+            offset = y1 - raw_scale * x1
+            return {
+                "source": "affine_two_point",
+                "task_type": task_type,
+                "estimated_prompt_tokens": int(round(x1)),
+                "actual_prompt_tokens": int(round(y1)),
+                "latest_estimated_prompt_tokens": int(round(x2)),
+                "latest_actual_prompt_tokens": int(round(y2)),
+                "token_scale": round(raw_scale, 4),
+                "token_offset": round(offset, 2),
+                "token_ratio": y2 / max(x2, 1.0),
+            }
+
+    return {
+        **calibration,
+        "source": "step_usage",
+        "task_type": task_type,
+        "latest_estimated_prompt_tokens": int(round(x2)),
+        "latest_actual_prompt_tokens": int(round(y2)),
+        "token_offset": int(round(y2 - x2)),
+        "token_scale": calibration.get("token_scale", 1.0),
+        "token_ratio": y2 / max(x2, 1.0),
+    }
+
+
 def apply_prompt_calibration(estimated_prompt_tokens: int, calibration: Optional[Dict[str, Any]]) -> int:
-    """Apply warmup-derived fixed overhead to a local prompt token estimate."""
+    """Apply warmup/affine calibration to a local prompt token estimate."""
+    est = max(int(estimated_prompt_tokens or 0), 1)
     if not calibration:
-        return max(int(estimated_prompt_tokens or 0), 1)
+        return est
+    token_scale = calibration.get("token_scale", 1.0)
     token_offset = calibration.get("token_offset")
+    if not isinstance(token_scale, (int, float)) or not (0.5 <= token_scale <= 2.5):
+        token_scale = 1.0
     if not isinstance(token_offset, (int, float)):
-        return max(int(estimated_prompt_tokens or 0), 1)
-    return max(int(round(estimated_prompt_tokens + token_offset)), 1)
+        return max(int(round(est * token_scale)), 1)
+    return max(int(round(est * token_scale + token_offset)), 1)
 
 
-def get_calibrated_generation_prompt_length(length: int, calibration: Optional[Dict[str, Any]] = None) -> int:
-    """Choose a local user-prompt length that should land closer to the requested API prompt tokens."""
+def get_calibrated_generation_prompt_length(
+    length: int,
+    calibration: Optional[Dict[str, Any]] = None,
+    task_type: str = "general",
+) -> int:
+    """Choose a local user-prompt length that lands closer to the requested API prompt tokens."""
     resolved_length = get_resolved_prompt_length(length)
     if not calibration:
         return resolved_length
 
     token_offset = calibration.get("token_offset")
+    token_scale = calibration.get("token_scale", 1.0)
     if not isinstance(token_offset, (int, float)):
         return resolved_length
+    if not isinstance(token_scale, (int, float)) or not (0.5 <= token_scale <= 2.5):
+        token_scale = 1.0
 
     if resolved_length <= SHORT_PROMPT_MAX_LENGTH:
         return resolved_length
 
-    system_tokens = estimate_token_count(DEFAULT_SYSTEM_PROMPT)
-    calibrated_user_length = int(round(resolved_length - system_tokens - token_offset))
+    system_tokens = estimate_token_count(get_system_prompt_for_task(task_type))
+    target_local_total = (resolved_length - token_offset) / token_scale
+    calibrated_user_length = int(round(target_local_total - system_tokens))
     return max(BENCHMARK_SUFFIX_TOKEN_LENGTH, calibrated_user_length)
 
 
@@ -2162,11 +2298,16 @@ def estimate_generated_prompt_tokens(
     length: int,
     seed: int = 1,
     calibration: Optional[Dict[str, Any]] = None,
+    task_type: str = "general",
 ) -> int:
-    """Estimate actual API prompt tokens after applying optional warmup calibration."""
-    generation_length = get_calibrated_generation_prompt_length(length, calibration)
+    """Estimate actual API prompt tokens after applying optional warmup/affine calibration."""
+    generation_length = get_calibrated_generation_prompt_length(length, calibration, task_type=task_type)
+    system_prompt = get_system_prompt_for_task(task_type)
     return apply_prompt_calibration(
-        estimate_prompt_tokens_for_messages(generate_prompt(generation_length, seed)),
+        estimate_prompt_tokens_for_messages(
+            generate_prompt(generation_length, seed, task_type=task_type),
+            system_prompt=system_prompt,
+        ),
         calibration,
     )
 
@@ -2221,24 +2362,47 @@ def has_llamacpp_style_timings(usage_info: Optional[Dict[str, Any]]) -> bool:
 
 
 def calculate_aggregate_throughput_metrics(results: list[Dict[str, Any]]) -> Dict[str, Any]:
-    """Aggregate concurrent throughput with server timings when available."""
+    """Aggregate concurrent throughput using engine-agnostic per-phase parallelism checks."""
     if not results:
         return {
             "prefill_time_ms": 0.0,
             "output_time_ms": 0.0,
             "prefill_speed": 0.0,
             "output_speed": 0.0,
+            "effective_prefill_speed": 0.0,
+            "total_cached_tokens": 0,
+            "total_uncached_prompt_tokens": 0,
+            "prompt_cache_hit_pct": 0.0,
+            "server_prefill_sum_ms": 0.0,
+            "pure_compute_prefill_speed": 0.0,
             "client_prefill_time_ms": 0.0,
             "client_output_time_ms": 0.0,
             "client_total_time_ms": 0.0,
             "client_has_phase_boundary": False,
+            "client_inferred_parallelism": None,
+            "prefill_inferred_parallelism": None,
+            "decode_inferred_parallelism": None,
+            "prefill_decode_overlap_ms": 0.0,
+            "prefill_decode_overlap_pct": 0.0,
+            "steady_decode_window_ms": 0.0,
+            "steady_decode_speed": None,
             "prefill_source": "client",
             "output_source": "client",
             "warnings": [],
         }
 
+    n_req = len(results)
     total_prompt_tokens = sum(r.get("prompt_tokens") or 0 for r in results)
     total_output_tokens = sum(r.get("output_tokens") or 0 for r in results)
+    total_cached_tokens = sum(max(0, int(r.get("cached_tokens") or 0)) for r in results)
+    total_uncached_prompt_tokens = sum(
+        max(0, int(r["uncached_prompt_tokens"]))
+        if r.get("uncached_prompt_tokens") is not None
+        else max(0, int((r.get("prompt_tokens") or 0) - min(r.get("prompt_tokens") or 0, max(0, int(r.get("cached_tokens") or 0)))))
+        for r in results
+    )
+    prompt_cache_hit_pct = round((total_cached_tokens / total_prompt_tokens) * 100.0, 1) if total_prompt_tokens > 0 else 0.0
+
     average_network_latency_ms = get_average_network_latency_ms([
         r.get("network_latency_ms") or 0 for r in results
     ])
@@ -2248,14 +2412,16 @@ def calculate_aggregate_throughput_metrics(results: list[Dict[str, Any]]) -> Dic
         and r.get("boundary_source") != "no_boundary_fallback"
         for r in results
     )
-    max_boundary = max(
+    boundary_timestamps = [
         r.get("first_token_timestamp")
         or r.get("boundary_timestamp")
         or r.get("end_timestamp")
         or min_start
         for r in results
-    )
-    client_prefill_time_ms = max(((max_boundary - min_start) * 1000) - average_network_latency_ms, 1)
+    ]
+    end_timestamps = [r.get("end_timestamp") or min_start for r in results]
+    max_boundary = max(boundary_timestamps)
+    min_boundary = min(boundary_timestamps)
     min_decode_start = min(
         r.get("first_token_timestamp")
         or r.get("boundary_timestamp")
@@ -2263,111 +2429,215 @@ def calculate_aggregate_throughput_metrics(results: list[Dict[str, Any]]) -> Dic
         or 0
         for r in results
     )
-    max_end = max(r.get("end_timestamp") or min_decode_start for r in results)
-    client_output_time_ms = max((max_end - min_decode_start) * 1000, 1)
-    client_total_time_ms = max(((max_end - min_start) * 1000) - average_network_latency_ms, 1)
+    max_end = max(end_timestamps)
+    min_end = min(end_timestamps)
 
-    use_server_prefill = all(
-        _has_positive_number(r.get("server_prefill_time_ms"))
-        and r.get("prefill_time_source") in (None, "server")
-        for r in results
+    raw_client_prefill_ms = max((max_boundary - min_start) * 1000, 1.0)
+    client_prefill_time_ms, applied_rtt_ms, rtt_skipped = safe_subtract_network_latency_ms(
+        raw_client_prefill_ms,
+        average_network_latency_ms,
     )
+    client_output_time_ms = max((max_end - min_decode_start) * 1000, 1.0)
+    raw_client_total_ms = max((max_end - min_start) * 1000, 1.0)
+    client_total_time_ms, _, _ = safe_subtract_network_latency_ms(
+        raw_client_total_ms,
+        average_network_latency_ms,
+    )
+
+    server_prefill_times = [
+        float(r["server_prefill_time_ms"]) for r in results
+        if _has_positive_number(r.get("server_prefill_time_ms"))
+    ]
+    server_output_times = [
+        float(r["server_decode_time_ms"]) for r in results
+        if _has_positive_number(r.get("server_decode_time_ms"))
+    ]
+    use_server_prefill = (
+        len(server_prefill_times) == n_req
+        and all(r.get("prefill_time_source") in (None, "server") for r in results)
+    )
+    use_server_output = (
+        len(server_output_times) == n_req
+        and all(r.get("output_time_source") in (None, "server") for r in results)
+    )
+
+    server_prefill_sum_ms = sum(server_prefill_times) if use_server_prefill else 0.0
+    server_prefill_max_ms = max(server_prefill_times) if use_server_prefill else 0.0
+    server_output_sum_ms = sum(server_output_times) if use_server_output else 0.0
+    server_output_max_ms = max(server_output_times) if use_server_output else 0.0
+    server_total_time_ms = sum(server_prefill_times) + sum(server_output_times)
+    pure_compute_prefill_speed = (
+        total_prompt_tokens / (server_prefill_sum_ms / 1000.0)
+        if server_prefill_sum_ms > 0 else 0.0
+    )
+
+    warnings: List[Dict[str, Any]] = []
+    prefill_inferred_parallelism: Optional[float] = None
+    decode_inferred_parallelism: Optional[float] = None
+    client_inferred_parallelism: Optional[float] = None
+
+    if n_req > 1 and server_total_time_ms > 0 and client_total_time_ms > 0:
+        client_inferred_parallelism = min(
+            float(n_req),
+            max(1.0, server_total_time_ms / client_total_time_ms),
+        )
+
+    # --- Per-phase Prefill resolution (engine-agnostic) ---
     if use_server_prefill:
-        prefill_time_ms = max(r["server_prefill_time_ms"] for r in results)
-        prefill_source = "server"
+        if n_req == 1:
+            prefill_time_ms = server_prefill_max_ms
+            prefill_source = "server"
+        elif has_client_phase_boundary and client_prefill_time_ms > 0:
+            prefill_inferred_parallelism = min(
+                float(n_req),
+                max(1.0, server_prefill_sum_ms / client_prefill_time_ms),
+            )
+            is_prefill_serialized = (
+                prefill_inferred_parallelism < n_req * 0.8
+                or client_prefill_time_ms > server_prefill_max_ms * 1.15
+            )
+            if is_prefill_serialized:
+                prefill_time_ms = client_prefill_time_ms
+                prefill_source = "client_prefill_serialized"
+                warnings.append({
+                    "type": "api_timing_mismatch",
+                    "kind": "prefill_timing",
+                    "reason": "prefill_slots_serialized",
+                    "api_time_ms": round(server_prefill_max_ms, 2),
+                    "api_sum_time_ms": round(server_prefill_sum_ms, 2),
+                    "client_time_ms": round(client_prefill_time_ms, 2),
+                    "inferred_parallelism": round(prefill_inferred_parallelism, 2),
+                    "configured_concurrency": n_req,
+                })
+            else:
+                prefill_time_ms = server_prefill_max_ms
+                prefill_source = "server"
+        else:
+            # Non-streaming multi-concurrency: cannot trust max(prompt_ms) alone
+            parallelism_est = client_inferred_parallelism if client_inferred_parallelism is not None else 1.0
+            if parallelism_est < n_req * 0.8 and server_prefill_sum_ms > 0:
+                prefill_time_ms = server_prefill_sum_ms / max(parallelism_est, 1.0)
+                prefill_source = "server_parallelism_adjusted"
+                warnings.append({
+                    "type": "api_timing_mismatch",
+                    "kind": "prefill_timing",
+                    "reason": "non_streaming_parallelism_adjusted",
+                    "api_time_ms": round(server_prefill_max_ms, 2),
+                    "api_sum_time_ms": round(server_prefill_sum_ms, 2),
+                    "inferred_parallelism": round(parallelism_est, 2),
+                    "configured_concurrency": n_req,
+                })
+            else:
+                prefill_time_ms = server_prefill_max_ms
+                prefill_source = "server"
     else:
         prefill_time_ms = client_prefill_time_ms
-        prefill_source = "client_latency_adjusted" if average_network_latency_ms > 0 else "client"
+        prefill_source = "client_latency_adjusted" if applied_rtt_ms > 0 else "client"
 
-    use_server_output = all(
-        _has_positive_number(r.get("server_decode_time_ms"))
-        and r.get("output_time_source") in (None, "server")
-        for r in results
-    )
+    # --- Per-phase Decode resolution (engine-agnostic) ---
     if use_server_output:
-        output_time_ms = max(r["server_decode_time_ms"] for r in results)
-        output_source = "server"
+        if n_req == 1:
+            output_time_ms = server_output_max_ms
+            output_source = "server"
+        elif has_client_phase_boundary and client_output_time_ms > 0:
+            decode_inferred_parallelism = min(
+                float(n_req),
+                max(1.0, server_output_sum_ms / client_output_time_ms),
+            )
+            if decode_inferred_parallelism < n_req * 0.8:
+                output_time_ms = client_output_time_ms
+                output_source = "client_decode_serialized"
+                warnings.append({
+                    "type": "api_timing_mismatch",
+                    "kind": "decode_timing",
+                    "reason": "decode_slots_serialized",
+                    "api_time_ms": round(server_output_max_ms, 2),
+                    "api_sum_time_ms": round(server_output_sum_ms, 2),
+                    "client_time_ms": round(client_output_time_ms, 2),
+                    "inferred_parallelism": round(decode_inferred_parallelism, 2),
+                    "configured_concurrency": n_req,
+                })
+            else:
+                output_time_ms = server_output_max_ms
+                output_source = "server"
+        else:
+            output_time_ms = server_output_max_ms
+            output_source = "server"
     else:
         output_time_ms = client_output_time_ms
         output_source = "client"
 
-    prefill_speed = total_prompt_tokens / (prefill_time_ms / 1000) if prefill_time_ms > 0 else 0.0
-    output_speed = total_output_tokens / (output_time_ms / 1000) if output_time_ms > 0 else 0.0
-    warnings: List[Dict[str, Any]] = []
-
-    has_concurrent_llamacpp_timings = (
-        len(results) > 1
-        and has_client_phase_boundary
-        and any(has_llamacpp_style_timings(r.get("usage_info")) for r in results)
-    )
-    server_prefill_times = [
-        r.get("server_prefill_time_ms") for r in results
-        if _has_positive_number(r.get("server_prefill_time_ms"))
-    ]
-    server_output_times = [
-        r.get("server_decode_time_ms") for r in results
-        if _has_positive_number(r.get("server_decode_time_ms"))
-    ]
-    server_total_time_ms = sum(server_prefill_times) + sum(server_output_times)
-    inferred_parallelism = 0.0
-    if has_concurrent_llamacpp_timings and server_total_time_ms > 0 and client_total_time_ms > 0:
-        inferred_parallelism = min(
-            float(len(results)),
-            max(1.0, server_total_time_ms / client_total_time_ms),
+    # --- Prefill / Decode overlap & steady-state decode throughput ---
+    prefill_decode_overlap_ms = 0.0
+    prefill_decode_overlap_pct = 0.0
+    steady_decode_window_ms = 0.0
+    steady_decode_speed: Optional[float] = None
+    if n_req > 1 and has_client_phase_boundary:
+        prefill_decode_overlap_ms = max(0.0, (max_boundary - min_boundary) * 1000.0)
+        prefill_decode_overlap_pct = round(
+            min(100.0, (prefill_decode_overlap_ms / max(client_output_time_ms, 1.0)) * 100.0),
+            1,
         )
+        steady_decode_window_ms = max(0.0, (min_end - max_boundary) * 1000.0)
+        if steady_decode_window_ms >= 500.0:
+            steady_tokens = 0.0
+            for r in results:
+                ts_list = r.get("token_timestamps") or []
+                if not ts_list:
+                    continue
+                in_window = sum(
+                    1 for t in ts_list
+                    if isinstance(t, dict)
+                    and isinstance(t.get("timestamp"), (int, float))
+                    and max_boundary <= t["timestamp"] <= min_end
+                )
+                if in_window > 0:
+                    out_toks = float(r.get("output_tokens") or len(ts_list))
+                    scale = out_toks / max(len(ts_list), 1)
+                    steady_tokens += in_window * scale
+            if steady_tokens > 0:
+                steady_decode_speed = round(steady_tokens / (steady_decode_window_ms / 1000.0), 2)
 
-    configured_parallelism = max(float(len(results)), 1.0)
-    has_limited_server_parallelism = (
-        inferred_parallelism > 0
-        and inferred_parallelism < configured_parallelism * 0.8
-    )
-    if has_limited_server_parallelism and use_server_prefill and server_prefill_times:
-        prefill_time_ms = client_prefill_time_ms
-        prefill_speed = total_prompt_tokens / (client_prefill_time_ms / 1000)
-        prefill_source = "client_llamacpp_timing_anomaly"
-        warnings.append({
-            "type": "api_timing_mismatch",
-            "kind": "prefill_timing",
-            "reason": "llamacpp_limited_parallel_slots",
-            "api_time_ms": round(max(server_prefill_times), 2),
-            "client_time_ms": round(client_prefill_time_ms, 2),
-            "inferred_parallelism": round(inferred_parallelism, 2),
-            "configured_concurrency": len(results),
-        })
+    if client_inferred_parallelism is None and prefill_inferred_parallelism is not None:
+        client_inferred_parallelism = prefill_inferred_parallelism
 
-    if has_limited_server_parallelism and use_server_output and server_output_times:
-        output_time_ms = client_output_time_ms
-        output_speed = total_output_tokens / (client_output_time_ms / 1000)
-        output_source = "client_llamacpp_timing_anomaly"
-        warnings.append({
-            "type": "api_timing_mismatch",
-            "kind": "decode_timing",
-            "reason": "llamacpp_limited_parallel_slots",
-            "api_time_ms": round(max(server_output_times), 2),
-            "client_time_ms": round(client_output_time_ms, 2),
-            "inferred_parallelism": round(inferred_parallelism, 2),
-            "configured_concurrency": len(results),
-        })
+    prefill_speed = total_prompt_tokens / (prefill_time_ms / 1000.0) if prefill_time_ms > 0 else 0.0
+    effective_prefill_speed = total_uncached_prompt_tokens / (prefill_time_ms / 1000.0) if prefill_time_ms > 0 else 0.0
+    output_speed = total_output_tokens / (output_time_ms / 1000.0) if output_time_ms > 0 else 0.0
 
     return {
         "prefill_time_ms": prefill_time_ms,
         "output_time_ms": output_time_ms,
         "prefill_speed": prefill_speed,
         "output_speed": output_speed,
+        "effective_prefill_speed": effective_prefill_speed,
+        "total_cached_tokens": total_cached_tokens,
+        "total_uncached_prompt_tokens": total_uncached_prompt_tokens,
+        "prompt_cache_hit_pct": prompt_cache_hit_pct,
+        "server_prefill_sum_ms": round(server_prefill_sum_ms, 2),
+        "pure_compute_prefill_speed": round(pure_compute_prefill_speed, 2),
         "client_prefill_time_ms": client_prefill_time_ms,
         "client_output_time_ms": client_output_time_ms,
         "client_total_time_ms": client_total_time_ms,
         "client_has_phase_boundary": has_client_phase_boundary,
+        "client_inferred_parallelism": round(client_inferred_parallelism, 2) if client_inferred_parallelism is not None else None,
+        "prefill_inferred_parallelism": round(prefill_inferred_parallelism, 2) if prefill_inferred_parallelism is not None else None,
+        "decode_inferred_parallelism": round(decode_inferred_parallelism, 2) if decode_inferred_parallelism is not None else None,
+        "prefill_decode_overlap_ms": round(prefill_decode_overlap_ms, 2),
+        "prefill_decode_overlap_pct": prefill_decode_overlap_pct,
+        "steady_decode_window_ms": round(steady_decode_window_ms, 2),
+        "steady_decode_speed": steady_decode_speed,
+        "network_latency_skipped": rtt_skipped,
         "prefill_source": prefill_source,
         "output_source": output_source,
         "warnings": warnings,
     }
 
 
-def generate_warmup_prompt() -> str:
-    """Generate a short randomized warmup prompt using the benchmark tokenizer path."""
+def generate_warmup_prompt(task_type: str = "general") -> str:
+    """Generate a short randomized warmup prompt matching the active task_type."""
     seed = random.randint(1, 1_000_000)
-    return generate_prompt(96, seed=seed)
+    return generate_prompt(96, seed=seed, task_type=task_type)
 
 
 async def send_warmup_request(
@@ -2378,9 +2648,11 @@ async def send_warmup_request(
     timeout: int,
     temperature: float,
     top_p: float,
+    task_type: str = "general",
 ) -> Optional[Dict[str, Any]]:
     """Send a short warmup request and wait for it to finish before benchmarking."""
-    warmup_prompt = generate_warmup_prompt()
+    warmup_prompt = generate_warmup_prompt(task_type=task_type)
+    system_prompt = get_system_prompt_for_task(task_type)
     warmup_timeout = max(timeout, 15000)
     timeout_seconds = warmup_timeout / 1000.0
 
@@ -2391,7 +2663,7 @@ async def send_warmup_request(
         payload = {
             "model": model_name,
             "messages": [
-                {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
+                {"role": "system", "content": system_prompt},
                 {"role": "user", "content": warmup_prompt},
             ],
             "max_tokens": 8,
@@ -2440,7 +2712,7 @@ async def send_warmup_request(
                     actual_prompt_tokens = extract_usage_token_stats(data["usage"]).get("prompt_tokens")
                 elif data.get("prompt_eval_count") is not None:
                     actual_prompt_tokens = _coerce_int(data.get("prompt_eval_count"))
-            calibration = build_prompt_calibration(warmup_prompt, actual_prompt_tokens)
+            calibration = build_prompt_calibration(warmup_prompt, actual_prompt_tokens, task_type=task_type)
         print("[Warmup] Warmup request completed.", flush=True)
         if calibration:
             print(
@@ -2575,7 +2847,9 @@ async def execute_single_request(
     """执行单个测试请求（支持共享连接池、流式死循环守卫与多场景题库）"""
     
     resolved_prompt_length = get_resolved_prompt_length(prompt_length)
-    generation_prompt_length = get_calibrated_generation_prompt_length(prompt_length, prompt_calibration)
+    generation_prompt_length = get_calibrated_generation_prompt_length(
+        prompt_length, prompt_calibration, task_type=task_type
+    )
     print(
         f"[Request] 开始请求 - 任务: {task_type}, Prompt长度: {prompt_length}, "
         f"目标长度: {resolved_prompt_length}, 输出长度: {output_length}, Seed: {seed}"
@@ -2629,6 +2903,7 @@ async def execute_single_request(
     reasoning_content = ""
     actual_output_tokens = None
     actual_prompt_tokens = None
+    cached_tokens = None
     reasoning_chunk_count = 0
     content_chunk_count = 0
     server_prefill_time_ms = None
@@ -2651,7 +2926,7 @@ async def execute_single_request(
     should_close_client = False
     http_client = client
     if http_client is None:
-        http_client = httpx.AsyncClient(timeout=timeout_obj, verify=False, http2=True)
+        http_client = httpx.AsyncClient(timeout=timeout_obj, verify=False, http2=HTTP2_AVAILABLE)
         should_close_client = True
 
     try:
@@ -2698,6 +2973,8 @@ async def execute_single_request(
                             actual_output_tokens = usage_stats["output_tokens"]
                             if _has_positive_number(usage_stats["prompt_tokens"]):
                                 actual_prompt_tokens = usage_stats["prompt_tokens"]
+                            if usage_stats.get("cached_tokens") is not None:
+                                cached_tokens = max(0, int(usage_stats["cached_tokens"]))
                             usage_info = usage.copy()
 
                             if usage.get("prompt_eval_duration"):
@@ -2714,8 +2991,26 @@ async def execute_single_request(
                             elif usage.get("completion_time"):
                                 server_decode_time_ms = usage["completion_time"] * 1000
 
-                            if data.get("timings"):
-                                usage_info["timings"] = data["timings"]
+                        # 总是合并独立的 data["timings"]（llama.cpp / basalt 常见独立 chunk）
+                        if isinstance(data.get("timings"), dict):
+                            timings = data["timings"]
+                            if usage_info is None:
+                                usage_info = {}
+                            usage_info["timings"] = timings
+                            if cached_tokens is None and timings.get("cache_n") is not None:
+                                parsed_cache_n = _coerce_int(timings.get("cache_n"))
+                                if parsed_cache_n is not None and parsed_cache_n >= 0:
+                                    cached_tokens = parsed_cache_n
+                            if not server_prefill_time_ms:
+                                if timings.get("prompt_eval_duration"):
+                                    server_prefill_time_ms = timings["prompt_eval_duration"] / 1_000_000
+                                elif timings.get("prompt_ms"):
+                                    server_prefill_time_ms = timings["prompt_ms"]
+                            if not server_decode_time_ms:
+                                if timings.get("eval_duration"):
+                                    server_decode_time_ms = timings["eval_duration"] / 1_000_000
+                                elif timings.get("predicted_ms"):
+                                    server_decode_time_ms = timings["predicted_ms"]
 
                         # 提取usage信息（Ollama格式）
                         if data.get("prompt_eval_count") is not None:
@@ -2740,20 +3035,6 @@ async def execute_single_request(
                                 usage_info["total_duration_ns"] = data["total_duration"]
                             if data.get("load_duration"):
                                 usage_info["load_duration_ns"] = data["load_duration"]
-                        
-                        # 提取timings
-                        if data.get("timings") and not (server_prefill_time_ms and server_decode_time_ms):
-                            timings = data["timings"]
-                            if not server_prefill_time_ms:
-                                if timings.get("prompt_eval_duration"):
-                                    server_prefill_time_ms = timings["prompt_eval_duration"] / 1_000_000
-                                elif timings.get("prompt_ms"):
-                                    server_prefill_time_ms = timings["prompt_ms"]
-                            if not server_decode_time_ms:
-                                if timings.get("eval_duration"):
-                                    server_decode_time_ms = timings["eval_duration"] / 1_000_000
-                                elif timings.get("predicted_ms"):
-                                    server_decode_time_ms = timings["predicted_ms"]
 
                         # 提取文本内容
                         content_text = None
@@ -2929,24 +3210,33 @@ async def execute_single_request(
         has_server_prefill_timing = _has_positive_number(server_prefill_time_ms)
         has_server_decode_timing = _has_positive_number(server_decode_time_ms)
         latency_adjustment_ms = network_latency_ms if _has_positive_number(network_latency_ms) else 0.0
-        client_prefill_time_ms = max(ttft_ms - latency_adjustment_ms, 1)
+        client_prefill_time_ms, effective_network_latency_ms, network_latency_skipped = safe_subtract_network_latency_ms(
+            ttft_ms, latency_adjustment_ms
+        )
+        client_total_time_ms, _, _ = safe_subtract_network_latency_ms(total_time_ms, latency_adjustment_ms)
         client_decode_time_ms = decode_time_ms
         if has_server_prefill_timing or has_server_decode_timing:
             prefill_time_ms = server_prefill_time_ms if has_server_prefill_timing else client_prefill_time_ms
             output_time_ms = server_decode_time_ms if has_server_decode_timing else client_decode_time_ms
-            prefill_time_source = "server" if has_server_prefill_timing else ("client_latency_adjusted" if latency_adjustment_ms > 0 else "client")
+            prefill_time_source = "server" if has_server_prefill_timing else ("client_latency_adjusted" if effective_network_latency_ms > 0 else "client")
             output_time_source = "server" if has_server_decode_timing else "client"
         else:
             prefill_time_ms = client_prefill_time_ms
             output_time_ms = client_decode_time_ms
-            prefill_time_source = "client_latency_adjusted" if latency_adjustment_ms > 0 else "client"
+            prefill_time_source = "client_latency_adjusted" if effective_network_latency_ms > 0 else "client"
             output_time_source = "client"
+
+        safe_cached_tokens = min(int(actual_prompt_tokens or 0), max(0, int(cached_tokens or 0)))
+        uncached_prompt_tokens = max(0, int(actual_prompt_tokens or 0) - safe_cached_tokens)
+        prompt_cache_hit_pct = round((safe_cached_tokens / actual_prompt_tokens) * 100.0, 1) if actual_prompt_tokens > 0 else 0.0
 
         # 计算速度 (tokens/second)
         if prefill_time_ms > 0:
             prefill_speed = (actual_prompt_tokens / (prefill_time_ms / 1000))
+            effective_prefill_speed = (uncached_prompt_tokens / (prefill_time_ms / 1000))
         else:
             prefill_speed = 0
+            effective_prefill_speed = 0
 
         if output_time_ms > 0 and actual_output_tokens > 0:
             output_speed = (actual_output_tokens / (output_time_ms / 1000))
@@ -2979,6 +3269,9 @@ async def execute_single_request(
             "requested_prompt_length": prompt_length,
             "generated_prompt_length": generation_prompt_length,
             "prompt_tokens": actual_prompt_tokens,
+            "cached_tokens": safe_cached_tokens,
+            "uncached_prompt_tokens": uncached_prompt_tokens,
+            "prompt_cache_hit_pct": prompt_cache_hit_pct,
             "estimated_prompt_tokens": estimated_prompt_tokens,
             "local_estimated_prompt_tokens": local_estimated_prompt_tokens,
             "local_estimated_output_tokens": local_output_tokens,
@@ -2987,6 +3280,7 @@ async def execute_single_request(
             "ttft_ms": round(ttft_ms, 2),
             "prefill_time_ms": round(prefill_time_ms, 2),
             "prefill_speed": round(prefill_speed, 2),
+            "effective_prefill_speed": round(effective_prefill_speed, 2),
             "output_time_ms": round(output_time_ms, 2),
             "output_speed": round(output_speed, 2),
             "total_time_ms": round(total_time_ms, 2),
@@ -3000,10 +3294,12 @@ async def execute_single_request(
             "prefill_time_source": prefill_time_source,
             "output_time_source": output_time_source,
             "network_latency_ms": round(latency_adjustment_ms, 2),
+            "effective_network_latency_ms": round(effective_network_latency_ms, 2),
+            "network_latency_skipped": network_latency_skipped,
             "network_latency_sample_count": network_latency_sample_count,
             "client_prefill_time_ms": round(client_prefill_time_ms, 2),
             "client_decode_time_ms": round(client_decode_time_ms, 2),
-            "client_total_time_ms": round(max(total_time_ms - latency_adjustment_ms, 1), 2),
+            "client_total_time_ms": round(client_total_time_ms, 2),
             "client_has_phase_boundary": boundary_source != "no_boundary_fallback",
             "has_streaming_content": first_token_time is not None,
             "chunk_count": chunk_count,
@@ -3112,6 +3408,34 @@ async def run_2d_matrix_benchmark(
 
     print(f"\n[Matrix] Starting 2D Matrix Sweep ({len(concurrency_ladder)}x{len(context_ladder)} = {total_cells} cells)...")
 
+    latency_samples: List[float] = []
+    prompt_calibration: Optional[Dict[str, Any]] = None
+    if total_cells > 0:
+        try:
+            prompt_calibration = await send_warmup_request(
+                api_url=api_url,
+                api_key=api_key,
+                api_type=api_type,
+                model_name=model_name,
+                timeout=timeout,
+                temperature=temperature,
+                top_p=top_p,
+                task_type=task_type,
+            )
+        except Exception as warmup_err:
+            print(f"[Matrix] Warmup note: {warmup_err}")
+        for _ in range(2):
+            await collect_network_latency_sample(
+                latency_samples,
+                api_url=api_url,
+                api_key=api_key,
+                api_type=api_type,
+                model_name=model_name,
+                timeout=timeout,
+                temperature=temperature,
+                top_p=top_p,
+            )
+
     for idx, (conc, ctx) in enumerate(cell_order):
         tokens_needed = conc * (ctx + max_tokens)
         if should_skip_matrix_cell(conc, ctx, max_tokens, max_kv_tokens):
@@ -3185,11 +3509,30 @@ async def run_2d_matrix_benchmark(
                 break
 
         try:
+            network_latency_ms = await collect_network_latency_sample(
+                latency_samples,
+                api_url=api_url,
+                api_key=api_key,
+                api_type=api_type,
+                model_name=model_name,
+                timeout=timeout,
+                temperature=temperature,
+                top_p=top_p,
+            )
+            estimated_prompt_tokens_for_timeout = estimate_generated_prompt_tokens(
+                ctx, calibration=prompt_calibration, task_type=task_type
+            )
+            dynamic_timeout = calculate_dynamic_timeout(estimated_prompt_tokens_for_timeout, timeout)
+
+            scraper = PrometheusTelemetryScraper(api_url, metrics_url) if metrics_url else None
+            if scraper:
+                scraper.start_sampling(interval=0.5)
+
             client_limits = httpx.Limits(
                 max_connections=max(256, conc * 2),
                 max_keepalive_connections=max(128, conc),
             )
-            async with httpx.AsyncClient(limits=client_limits, http2=True, timeout=timeout / 1000.0, verify=False) as http_client:
+            async with httpx.AsyncClient(limits=client_limits, http2=HTTP2_AVAILABLE, timeout=dynamic_timeout / 1000.0, verify=False) as http_client:
                 seeds = [random.randint(1000, 999999) for _ in range(conc)]
                 tasks = [
                     execute_single_request(
@@ -3199,12 +3542,15 @@ async def run_2d_matrix_benchmark(
                         model_name=model_name,
                         prompt_length=ctx,
                         output_length=max_tokens,
-                        timeout=timeout,
+                        timeout=dynamic_timeout,
                         temperature=temperature,
                         top_p=top_p,
                         presence_penalty=presence_penalty,
                         frequency_penalty=frequency_penalty,
                         seed=s,
+                        network_latency_ms=network_latency_ms,
+                        network_latency_sample_count=len(latency_samples),
+                        prompt_calibration=prompt_calibration,
                         client=http_client,
                         enable_watchdog=enable_watchdog,
                         task_type=task_type,
@@ -3212,6 +3558,8 @@ async def run_2d_matrix_benchmark(
                     for s in seeds
                 ]
                 req_results = await asyncio.gather(*tasks, return_exceptions=True)
+
+            telemetry_summary = await scraper.stop_sampling() if scraper else {}
 
             succ = [r for r in req_results if isinstance(r, dict) and r.get("success")]
             failed_count = conc - len(succ)
@@ -3242,16 +3590,34 @@ async def run_2d_matrix_benchmark(
                 completed_cells += 1
                 all_successful_requests.extend(succ)
 
-                avg_prefill = sum(r["prefill_speed"] for r in succ) / len(succ)
-                avg_decode = sum(r["output_speed"] for r in succ) / len(succ)
+                non_loop_succ = [r for r in succ if not r.get("loop_detected") and (r.get("output_speed") or 0) > 0]
+                avg_stream_prefill = sum(r["prefill_speed"] for r in succ) / len(succ)
+                avg_stream_decode = (
+                    sum(r["output_speed"] for r in non_loop_succ) / len(non_loop_succ)
+                    if non_loop_succ else 0.0
+                )
                 max_prefill = max(r["prefill_speed"] for r in succ)
-                max_decode = max(r["output_speed"] for r in succ)
+                max_decode = max((r["output_speed"] for r in non_loop_succ), default=0.0)
                 avg_ttft = sum(r["ttft_ms"] for r in succ) / len(succ)
+                avg_local_est_prompt = sum(r.get("local_estimated_prompt_tokens") or 0 for r in succ) / len(succ)
+                avg_actual_prompt = sum(r.get("prompt_tokens") or 0 for r in succ) / len(succ)
+                prompt_calibration = update_prompt_calibration_from_step(
+                    prompt_calibration,
+                    avg_local_est_prompt if avg_local_est_prompt > 0 else None,
+                    avg_actual_prompt if avg_actual_prompt > 0 else None,
+                    task_type=task_type,
+                )
 
                 aggregate_metrics = calculate_aggregate_throughput_metrics(succ)
+                agg_prefill_speed = float(aggregate_metrics.get("prefill_speed") or avg_stream_prefill)
+                agg_decode_speed = (
+                    LOOP_CELL_TPS if any(r.get("loop_detected") for r in succ)
+                    else float(aggregate_metrics.get("output_speed") or avg_stream_decode)
+                )
+
                 eff_conc = calculate_effective_concurrency(
                     concurrency=conc,
-                    telemetry_summary={},
+                    telemetry_summary=telemetry_summary,
                     client_inferred_parallelism=aggregate_metrics.get("client_inferred_parallelism"),
                 )
 
@@ -3279,11 +3645,12 @@ async def run_2d_matrix_benchmark(
                 loop_detected = any(r.get("loop_detected") for r in succ)
                 status_str = "成功" if not loop_detected else "ERROR: loop"
 
-                if avg_decode > peak_decode_tps:
-                    peak_decode_tps = round(avg_decode, 2)
+                if agg_decode_speed > peak_decode_tps:
+                    peak_decode_tps = round(agg_decode_speed, 2)
                     peak_point = {"concurrency": conc, "context": ctx, "decode_tps": peak_decode_tps}
 
-                if saturation_onset == "None" and eff_conc.get("is_saturated"):
+                is_sat = bool(eff_conc.get("is_capacity_limited") or eff_conc.get("is_saturated"))
+                if saturation_onset == "None" and is_sat:
                     saturation_onset = eff_conc.get("label", f"{conc}x")
 
                 cell_vh = compute_verification_hash(
@@ -3300,17 +3667,38 @@ async def run_2d_matrix_benchmark(
                     "context": ctx,
                     "prompt_length": ctx,
                     "requested_prompt_length": ctx,
-                    "decode_tps": round(avg_decode, 2),
-                    "avg_decode_speed": round(avg_decode, 2),
-                    "avg_prefill_speed": round(avg_prefill, 2),
+                    "avg_prompt_tokens": round(avg_actual_prompt, 2),
+                    "decode_tps": round(agg_decode_speed, 2),
+                    "prefill_speed": round(agg_prefill_speed, 2),
+                    "output_speed": round(agg_decode_speed, 2),
+                    "avg_decode_speed": round(agg_decode_speed, 2),
+                    "avg_prefill_speed": round(agg_prefill_speed, 2),
+                    "avg_stream_decode_speed": round(avg_stream_decode, 2),
+                    "avg_stream_prefill_speed": round(avg_stream_prefill, 2),
+                    "aggregate_prefill_speed": round(agg_prefill_speed, 2),
+                    "aggregate_output_speed": round(agg_decode_speed, 2),
+                    "aggregate_prefill_source": aggregate_metrics.get("prefill_source"),
+                    "aggregate_output_source": aggregate_metrics.get("output_source"),
+                    "effective_prefill_speed": round(aggregate_metrics.get("effective_prefill_speed") or 0.0, 2),
+                    "total_cached_tokens": aggregate_metrics.get("total_cached_tokens", 0),
+                    "prompt_cache_hit_pct": aggregate_metrics.get("prompt_cache_hit_pct", 0.0),
+                    "pure_compute_prefill_speed": aggregate_metrics.get("pure_compute_prefill_speed", 0.0),
+                    "prefill_decode_overlap_ms": aggregate_metrics.get("prefill_decode_overlap_ms", 0.0),
+                    "prefill_decode_overlap_pct": aggregate_metrics.get("prefill_decode_overlap_pct", 0.0),
+                    "steady_decode_speed": aggregate_metrics.get("steady_decode_speed"),
+                    "client_inferred_parallelism": aggregate_metrics.get("client_inferred_parallelism"),
+                    "prefill_inferred_parallelism": aggregate_metrics.get("prefill_inferred_parallelism"),
+                    "decode_inferred_parallelism": aggregate_metrics.get("decode_inferred_parallelism"),
                     "max_decode_speed": round(max_decode, 2),
                     "max_prefill_speed": round(max_prefill, 2),
                     "ttft_ms": round(avg_ttft, 2),
                     "avg_ttft_ms": round(avg_ttft, 2),
                     "ttft_stats": ttft_stats,
                     "itl_stats": itl_stats,
+                    "telemetry": telemetry_summary,
                     "effective_concurrency": eff_conc.get("label", f"{conc}/{conc}"),
                     "effective_concurrency_detail": eff_conc,
+                    "is_saturated": is_sat,
                     "loop_detected": loop_detected,
                     "skipped": False,
                     "status": status_str,
@@ -3323,9 +3711,12 @@ async def run_2d_matrix_benchmark(
                             "concurrency": r.get("concurrency", 1),
                             "output_speed": r.get("output_speed"),
                             "prefill_speed": r.get("prefill_speed"),
+                            "effective_prefill_speed": r.get("effective_prefill_speed"),
+                            "cached_tokens": r.get("cached_tokens", 0),
                             "ttft_ms": r.get("ttft_ms"),
                             "avg_ttft_ms": r.get("ttft_ms"),
                             "output_tokens": r.get("output_tokens"),
+                            "prompt_tokens": r.get("prompt_tokens"),
                             "total_time_ms": r.get("total_time_ms"),
                             "loop_detected": r.get("loop_detected", False),
                             "status": r.get("status", "成功"),
@@ -3375,13 +3766,13 @@ async def run_2d_matrix_benchmark(
         await asyncio.sleep(1.0)
 
     peak_concurrency = max(concurrency_ladder) if concurrency_ladder else 1
-    valid_decodes = [c["avg_decode_speed"] for c in all_cell_results if not c.get("skipped") and c.get("avg_decode_speed", 0) > 0]
+    valid_decodes = [c["avg_decode_speed"] for c in all_cell_results if not c.get("skipped") and not c.get("loop_detected") and c.get("avg_decode_speed", 0) > 0]
     valid_prefills = [c["avg_prefill_speed"] for c in all_cell_results if not c.get("skipped") and c.get("avg_prefill_speed", 0) > 0]
 
     overall_avg_decode = sum(valid_decodes) / len(valid_decodes) if valid_decodes else 0.0
     overall_avg_prefill = sum(valid_prefills) / len(valid_prefills) if valid_prefills else 0.0
-    overall_max_decode = max((c.get("max_decode_speed", 0.0) for c in all_cell_results if not c.get("skipped")), default=0.0)
-    overall_max_prefill = max((c.get("max_prefill_speed", 0.0) for c in all_cell_results if not c.get("skipped")), default=0.0)
+    overall_max_decode = max(valid_decodes, default=0.0)
+    overall_max_prefill = max(valid_prefills, default=0.0)
 
     matrix_summary = {
         "task_type": task_type,
@@ -3512,12 +3903,16 @@ async def run_sustained_decode_benchmark(
 
     print(f"\n[Sustained] Starting Sustained Decode: Concurrency={concurrency}, Duration={duration_seconds}s, Prompt={prompt_length} tokens...")
 
+    scraper = PrometheusTelemetryScraper(api_url, metrics_url) if metrics_url else None
+    if scraper:
+        scraper.start_sampling(interval=0.5)
+
     client_limits = httpx.Limits(
         max_connections=max(256, concurrency * 2),
         max_keepalive_connections=max(128, concurrency),
     )
 
-    async with httpx.AsyncClient(limits=client_limits, http2=True, timeout=timeout / 1000.0, verify=False) as http_client:
+    async with httpx.AsyncClient(limits=client_limits, http2=HTTP2_AVAILABLE, timeout=timeout / 1000.0, verify=False) as http_client:
         async def worker(worker_id: int):
             nonlocal total_tokens_generated, active_stream_count
             req_index = 0
@@ -3616,6 +4011,14 @@ async def run_sustained_decode_benchmark(
         done, pending = await asyncio.wait(workers, timeout=2.0)
         for p in pending:
             p.cancel()
+        if pending:
+            await asyncio.gather(*pending, return_exceptions=True)
+        try:
+            await ticker_task
+        except asyncio.CancelledError:
+            pass
+
+    telemetry_summary = await scraper.stop_sampling() if scraper else {}
 
     actual_duration_sec = time.monotonic() - window_start
     stream_durations = [r["output_time_ms"] / 1000.0 for r in completed_requests if r.get("output_time_ms")]
@@ -3623,25 +4026,51 @@ async def run_sustained_decode_benchmark(
     avg_stream_decode_speed = (total_tokens_generated / sum_stream_durations) if sum_stream_durations > 0 else 0.0
 
     all_ttft = [r["ttft_ms"] for r in completed_requests if r.get("ttft_ms")]
-    sum_ttft_s = sum(all_ttft) / 1000.0
-    total_prompt_tokens = sum(r.get("prompt_tokens") or prompt_length for r in completed_requests)
-    avg_prefill = round(total_prompt_tokens / sum_ttft_s, 2) if sum_ttft_s > 0 else 0.0
-
-    first_tokens = [
-        r.get("first_token_timestamp") or r.get("boundary_timestamp") or r.get("start_timestamp")
+    prefill_durations_ms = [
+        float(r.get("server_prefill_time_ms") or r.get("prefill_time_ms") or r.get("ttft_ms") or 0.0)
         for r in completed_requests
-        if r.get("start_timestamp") is not None
+        if (r.get("server_prefill_time_ms") or r.get("prefill_time_ms") or r.get("ttft_ms"))
     ]
-    end_tokens = [r.get("end_timestamp") for r in completed_requests if r.get("end_timestamp") is not None]
-    if first_tokens and end_tokens and len(completed_requests) > 1:
-        active_decode_span_s = max(max(end_tokens) - min(first_tokens), 0.001)
-    else:
-        active_decode_span_s = sum_stream_durations if concurrency == 1 else actual_duration_sec
+    sum_prefill_s = sum(prefill_durations_ms) / 1000.0
+    total_prompt_tokens = sum(r.get("prompt_tokens") or prompt_length for r in completed_requests)
+    total_cached_tokens = sum(max(0, int(r.get("cached_tokens") or 0)) for r in completed_requests)
+    total_uncached_prompt_tokens = sum(
+        max(0, int(r["uncached_prompt_tokens"]))
+        if r.get("uncached_prompt_tokens") is not None
+        else max(0, int((r.get("prompt_tokens") or prompt_length) - max(0, int(r.get("cached_tokens") or 0))))
+        for r in completed_requests
+    )
+    prompt_cache_hit_pct = round((total_cached_tokens / total_prompt_tokens) * 100.0, 1) if total_prompt_tokens > 0 else 0.0
+    avg_prefill = round(total_prompt_tokens / sum_prefill_s, 2) if sum_prefill_s > 0 else 0.0
+    effective_prefill_speed = round(total_uncached_prompt_tokens / sum_prefill_s, 2) if sum_prefill_s > 0 else 0.0
 
-    inferred_parallelism = min(float(concurrency), max(1.0, sum_stream_durations / active_decode_span_s)) if active_decode_span_s > 0 else float(concurrency)
-    is_saturated = concurrency > 1 and inferred_parallelism < (concurrency * 0.8)
-    p_effective = inferred_parallelism if is_saturated else float(concurrency)
-    eff_conc_label = f"({round(inferred_parallelism)}/{concurrency})*" if is_saturated else f"{concurrency}/{concurrency}"
+    # Use full request active span (prefill + decode) for saturation inference so inter-request
+    # prefill gaps do not falsely trigger (3/4)* saturation and under-report steady decode TPS.
+    req_starts = [r.get("start_timestamp") for r in completed_requests if r.get("start_timestamp") is not None]
+    req_ends = [r.get("end_timestamp") for r in completed_requests if r.get("end_timestamp") is not None]
+    sum_req_durations_s = sum(
+        max(0.0, float(r["end_timestamp"]) - float(r["start_timestamp"]))
+        for r in completed_requests
+        if r.get("start_timestamp") is not None and r.get("end_timestamp") is not None
+    )
+    if req_starts and req_ends and len(completed_requests) > 1:
+        active_span_s = max(max(req_ends) - min(req_starts), 0.001)
+    else:
+        active_span_s = sum_req_durations_s if concurrency == 1 else actual_duration_sec
+
+    inferred_parallelism = (
+        min(float(concurrency), max(1.0, sum_req_durations_s / active_span_s))
+        if active_span_s > 0 and sum_req_durations_s > 0
+        else float(concurrency)
+    )
+    eff_conc_detail = calculate_effective_concurrency(
+        concurrency=concurrency,
+        telemetry_summary=telemetry_summary,
+        client_inferred_parallelism=inferred_parallelism,
+    )
+    is_saturated = bool(eff_conc_detail.get("is_capacity_limited"))
+    p_effective = float(eff_conc_detail.get("effective_concurrency", concurrency)) if is_saturated else float(concurrency)
+    eff_conc_label = eff_conc_detail.get("label", f"{concurrency}/{concurrency}")
 
     # Pure steady-state decode throughput (deducting TTFT / prefill duration)
     steady_decode_tps = avg_stream_decode_speed * p_effective
@@ -3698,11 +4127,16 @@ async def run_sustained_decode_benchmark(
         "avg_stream_decode_tps": round(avg_stream_decode_speed, 2),
         "max_decode_speed": round(steady_decode_tps, 2),
         "avg_prefill_speed": avg_prefill,
+        "effective_prefill_speed": effective_prefill_speed,
+        "total_cached_tokens": total_cached_tokens,
+        "prompt_cache_hit_pct": prompt_cache_hit_pct,
         "max_prefill_speed": avg_prefill,
         "avg_ttft_ms": ttft_stats["avg"],
         "ttft_stats": ttft_stats,
         "itl_stats": itl_stats,
         "effective_concurrency": eff_conc_label,
+        "effective_concurrency_detail": eff_conc_detail,
+        "telemetry": telemetry_summary,
         "inferred_parallelism": round(inferred_parallelism, 2),
         "pure_decode_time_sec": round(sum_stream_durations, 2),
         "avg_stream_decode_speed": round(avg_stream_decode_speed, 2),
@@ -3919,6 +4353,7 @@ async def websocket_test_endpoint(websocket: WebSocket):
                 timeout=config.timeout,
                 temperature=config.temperature,
                 top_p=config.top_p,
+                task_type=task_type,
             )
         
             await collect_network_latency_sample(
@@ -3969,7 +4404,9 @@ async def websocket_test_endpoint(websocket: WebSocket):
 
             # 创建并发任务（每个任务使用不同的seed避免cache）
             # 根据prompt长度动态计算超时时间
-            estimated_prompt_tokens_for_timeout = estimate_generated_prompt_tokens(length, calibration=prompt_calibration)
+            estimated_prompt_tokens_for_timeout = estimate_generated_prompt_tokens(
+                length, calibration=prompt_calibration, task_type=task_type
+            )
             print(
                 f"[PromptEstimate] Requested={length}, estimated_actual_prompt_tokens="
                 f"{estimated_prompt_tokens_for_timeout}",
@@ -3993,7 +4430,7 @@ async def websocket_test_endpoint(websocket: WebSocket):
                 limits=limits,
                 timeout=timeout_obj,
                 verify=False,
-                http2=True,
+                http2=HTTP2_AVAILABLE,
             ) as shared_client:
                 tasks = []
                 for i in range(config.concurrency):
@@ -4051,6 +4488,13 @@ async def websocket_test_endpoint(websocket: WebSocket):
                 max_output_speed = max(r["output_speed"] for r in successful_results)
                 avg_ttft = sum(r["ttft_ms"] for r in successful_results) / len(successful_results)
                 avg_prompt_tokens = sum(r["prompt_tokens"] for r in successful_results) / len(successful_results)
+                avg_local_est_prompt = sum(r.get("local_estimated_prompt_tokens") or 0 for r in successful_results) / len(successful_results)
+                prompt_calibration = update_prompt_calibration_from_step(
+                    prompt_calibration,
+                    avg_local_est_prompt if avg_local_est_prompt > 0 else None,
+                    avg_prompt_tokens if avg_prompt_tokens > 0 else None,
+                    task_type=task_type,
+                )
                 aggregate_metrics = calculate_aggregate_throughput_metrics(successful_results)
                 boundary_fallback_count = sum(1 for r in successful_results if r.get("boundary_source") == "first_chunk_fallback")
                 aggregate_warnings = aggregate_metrics.get("warnings") or []
@@ -4124,12 +4568,16 @@ async def websocket_test_endpoint(websocket: WebSocket):
                     record_tags.append("prefill_source:server")
                 elif aggregate_metrics["prefill_source"] == "client_latency_adjusted":
                     record_tags.append("prefill_source:client_latency_adjusted")
-                elif aggregate_metrics["prefill_source"] == "client_llamacpp_timing_anomaly":
-                    record_tags.append("prefill_source:client_llamacpp_timing_anomaly")
+                elif aggregate_metrics["prefill_source"] in ("client_llamacpp_timing_anomaly", "client_prefill_serialized"):
+                    record_tags.append(f"prefill_source:{aggregate_metrics['prefill_source']}")
+                elif aggregate_metrics["prefill_source"] == "server_parallelism_adjusted":
+                    record_tags.append("prefill_source:server_parallelism_adjusted")
                 if aggregate_metrics["output_source"] == "server":
                     record_tags.append("decode_source:server")
-                elif aggregate_metrics["output_source"] == "client_llamacpp_timing_anomaly":
-                    record_tags.append("decode_source:client_llamacpp_timing_anomaly")
+                elif aggregate_metrics["output_source"] in ("client_llamacpp_timing_anomaly", "client_decode_serialized"):
+                    record_tags.append(f"decode_source:{aggregate_metrics['output_source']}")
+                if (aggregate_metrics.get("prompt_cache_hit_pct") or 0) > 0:
+                    record_tags.append(f"prefix_cache:{aggregate_metrics['prompt_cache_hit_pct']:.1f}%")
                 if eff_conc.get("is_capacity_limited"):
                     record_tags.append(f"effective_concurrency:{eff_conc['label']}")
                 if loop_detected:
@@ -4171,10 +4619,24 @@ async def websocket_test_endpoint(websocket: WebSocket):
                     "aggregate_output_time_ms": round(aggregate_metrics["output_time_ms"], 2),
                     "aggregate_prefill_speed": round(aggregate_metrics["prefill_speed"], 2),
                     "aggregate_output_speed": round(aggregate_metrics["output_speed"], 2),
+                    "effective_prefill_speed": round(aggregate_metrics.get("effective_prefill_speed") or 0.0, 2),
+                    "total_cached_tokens": aggregate_metrics.get("total_cached_tokens", 0),
+                    "total_uncached_prompt_tokens": aggregate_metrics.get("total_uncached_prompt_tokens", 0),
+                    "prompt_cache_hit_pct": aggregate_metrics.get("prompt_cache_hit_pct", 0.0),
+                    "server_prefill_sum_ms": aggregate_metrics.get("server_prefill_sum_ms", 0.0),
+                    "pure_compute_prefill_speed": aggregate_metrics.get("pure_compute_prefill_speed", 0.0),
                     "client_prefill_time_ms": round(aggregate_metrics.get("client_prefill_time_ms") or 0, 2),
                     "client_output_time_ms": round(aggregate_metrics.get("client_output_time_ms") or 0, 2),
                     "client_total_time_ms": round(aggregate_metrics.get("client_total_time_ms") or 0, 2),
                     "client_has_phase_boundary": bool(aggregate_metrics.get("client_has_phase_boundary")),
+                    "client_inferred_parallelism": aggregate_metrics.get("client_inferred_parallelism"),
+                    "prefill_inferred_parallelism": aggregate_metrics.get("prefill_inferred_parallelism"),
+                    "decode_inferred_parallelism": aggregate_metrics.get("decode_inferred_parallelism"),
+                    "prefill_decode_overlap_ms": aggregate_metrics.get("prefill_decode_overlap_ms", 0.0),
+                    "prefill_decode_overlap_pct": aggregate_metrics.get("prefill_decode_overlap_pct", 0.0),
+                    "steady_decode_window_ms": aggregate_metrics.get("steady_decode_window_ms", 0.0),
+                    "steady_decode_speed": aggregate_metrics.get("steady_decode_speed"),
+                    "network_latency_skipped": bool(aggregate_metrics.get("network_latency_skipped")),
                     "aggregate_prefill_source": aggregate_metrics["prefill_source"],
                     "aggregate_output_source": aggregate_metrics["output_source"],
                     "avg_ttft_ms": round(avg_ttft, 2),
@@ -4985,6 +5447,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
             timeout=timeout,
             temperature=temperature,
             top_p=top_p,
+            task_type=task_type,
         )
     except Exception as e:
         print(f"[Init] Warmup request note: {e}")
@@ -5027,7 +5490,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
             max_connections=max(256, concurrency * 2),
             max_keepalive_connections=max(128, concurrency),
         )
-        async with httpx.AsyncClient(limits=client_limits, http2=True, timeout=timeout / 1000.0, verify=False) as http_client:
+        async with httpx.AsyncClient(limits=client_limits, http2=HTTP2_AVAILABLE, timeout=timeout / 1000.0, verify=False) as http_client:
             for length in context_list:
                 resolved_length = get_resolved_prompt_length(length)
                 print(f"[Run] Testing Concurrency={concurrency}, Context={resolved_length} tokens...")
@@ -5043,7 +5506,12 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
                     top_p=top_p,
                 )
 
-                scraper = PrometheusTelemetryScraper(metrics_url)
+                estimated_prompt_tokens_for_timeout = estimate_generated_prompt_tokens(
+                    length, calibration=prompt_calibration, task_type=task_type
+                )
+                dynamic_timeout = calculate_dynamic_timeout(estimated_prompt_tokens_for_timeout, timeout)
+
+                scraper = PrometheusTelemetryScraper(api_url, metrics_url)
                 await scraper.start()
 
                 seeds = [random.randint(1000, 999999) for _ in range(concurrency)]
@@ -5055,7 +5523,7 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
                         model_name=model_name,
                         prompt_length=length,
                         output_length=max_tokens,
-                        timeout=timeout,
+                        timeout=dynamic_timeout,
                         temperature=temperature,
                         top_p=top_p,
                         presence_penalty=0.0,
@@ -5092,13 +5560,23 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
 
                 all_succ_results.extend(successful_results)
 
-                avg_prefill = sum(r["prefill_speed"] for r in successful_results) / len(successful_results)
-                avg_decode = sum(r["output_speed"] for r in successful_results) / len(successful_results)
+                avg_stream_prefill = sum(r["prefill_speed"] for r in successful_results) / len(successful_results)
+                avg_stream_decode = sum(r["output_speed"] for r in successful_results) / len(successful_results)
                 max_prefill = max(r["prefill_speed"] for r in successful_results)
                 max_decode = max(r["output_speed"] for r in successful_results)
                 avg_ttft = sum(r["ttft_ms"] for r in successful_results) / len(successful_results)
+                avg_actual_prompt = sum(r.get("prompt_tokens") or 0 for r in successful_results) / len(successful_results)
+                avg_local_est_prompt = sum(r.get("local_estimated_prompt_tokens") or 0 for r in successful_results) / len(successful_results)
+                prompt_calibration = update_prompt_calibration_from_step(
+                    prompt_calibration,
+                    avg_local_est_prompt if avg_local_est_prompt > 0 else None,
+                    avg_actual_prompt if avg_actual_prompt > 0 else None,
+                    task_type=task_type,
+                )
 
                 aggregate_metrics = calculate_aggregate_throughput_metrics(successful_results)
+                agg_prefill = float(aggregate_metrics.get("prefill_speed") or avg_stream_prefill)
+                agg_decode = float(aggregate_metrics.get("output_speed") or avg_stream_decode)
                 client_inferred_parallelism = aggregate_metrics.get("client_inferred_parallelism")
                 eff_conc = calculate_effective_concurrency(
                     concurrency=concurrency,
@@ -5123,11 +5601,10 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
 
                 loop_detected = any(r.get("loop_detected") for r in successful_results)
 
-                kv_cache_str = (
-                    f"{telemetry_summary['kv_cache_usage_pct']:.1f}%"
-                    if telemetry_summary.get("kv_cache_usage_pct") is not None
-                    else "N/A"
-                )
+                kv_cache_val = telemetry_summary.get("max_kv_cache_pct")
+                if kv_cache_val is None:
+                    kv_cache_val = telemetry_summary.get("mean_kv_cache_pct")
+                kv_cache_str = f"{kv_cache_val:.1f}%" if kv_cache_val is not None else "N/A"
 
                 cell_vh = compute_verification_hash(
                     model_name=model_name,
@@ -5142,18 +5619,32 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
                     "task_type": task_type,
                     "prompt_length": resolved_length,
                     "requested_prompt_length": length,
+                    "avg_prompt_tokens": round(avg_actual_prompt, 2),
                     "concurrency": concurrency,
                     "avg_ttft_ms": round(avg_ttft, 2),
                     "ttft_p50_ms": round(ttft_p50, 2),
                     "ttft_p90_ms": round(ttft_p90, 2),
                     "ttft_p99_ms": round(ttft_p99, 2),
-                    "avg_prefill_speed": round(avg_prefill, 2),
-                    "avg_decode_speed": round(avg_decode, 2),
+                    "avg_prefill_speed": round(agg_prefill, 2),
+                    "avg_decode_speed": round(agg_decode, 2),
+                    "avg_stream_prefill_speed": round(avg_stream_prefill, 2),
+                    "avg_stream_decode_speed": round(avg_stream_decode, 2),
+                    "aggregate_prefill_speed": round(agg_prefill, 2),
+                    "aggregate_output_speed": round(agg_decode, 2),
+                    "aggregate_prefill_source": aggregate_metrics.get("prefill_source"),
+                    "aggregate_output_source": aggregate_metrics.get("output_source"),
+                    "effective_prefill_speed": round(aggregate_metrics.get("effective_prefill_speed") or 0.0, 2),
+                    "total_cached_tokens": aggregate_metrics.get("total_cached_tokens", 0),
+                    "prompt_cache_hit_pct": aggregate_metrics.get("prompt_cache_hit_pct", 0.0),
+                    "pure_compute_prefill_speed": aggregate_metrics.get("pure_compute_prefill_speed", 0.0),
+                    "prefill_decode_overlap_ms": aggregate_metrics.get("prefill_decode_overlap_ms", 0.0),
+                    "prefill_decode_overlap_pct": aggregate_metrics.get("prefill_decode_overlap_pct", 0.0),
+                    "steady_decode_speed": aggregate_metrics.get("steady_decode_speed"),
                     "max_prefill_speed": round(max_prefill, 2),
                     "max_decode_speed": round(max_decode, 2),
-                    "output_speed": round(avg_decode, 2),
-                    "decode_tps": round(avg_decode, 2),
-                    "prefill_speed": round(avg_prefill, 2),
+                    "output_speed": round(agg_decode, 2),
+                    "decode_tps": round(agg_decode, 2),
+                    "prefill_speed": round(agg_prefill, 2),
                     "itl_p50_ms": round(itl_p50, 2),
                     "itl_p90_ms": round(itl_p90, 2),
                     "itl_p99_ms": round(itl_p99, 2),
@@ -5169,22 +5660,28 @@ async def run_cli_benchmark(args: argparse.Namespace) -> int:
                 all_cell_results.append(cell_data)
 
                 status_str = "✅ PASS" if not loop_detected else "⚠️ LOOP DETECTED"
+                cache_pct = aggregate_metrics.get("prompt_cache_hit_pct", 0.0)
+                steady_tps = aggregate_metrics.get("steady_decode_speed")
+                steady_str = f"{steady_tps:.1f}" if steady_tps is not None else "N/A"
                 print(
-                    f"  -> C={concurrency:3d} | L={resolved_length:5d} | "
-                    f"TTFT P50={ttft_p50:6.1f}ms | Decode TPS={avg_decode:6.1f} | "
-                    f"ITL P50={itl_p50:5.1f}ms | KV Cache={kv_cache_str:>6} | "
-                    f"Eff. Conc={eff_conc['label']:>7} | {status_str}"
+                    f"  -> C={concurrency:3d} | L={resolved_length:5d} (act={avg_actual_prompt:.0f}) | "
+                    f"Prefill={agg_prefill:7.1f} (eff={aggregate_metrics.get('effective_prefill_speed', 0.0):7.1f}, cache={cache_pct:.0f}%) | "
+                    f"Decode TPS={agg_decode:6.1f} (steady={steady_str}) | "
+                    f"TTFT P50={ttft_p50:6.1f}ms | ITL P50={itl_p50:5.1f}ms | KV={kv_cache_str:>6} | "
+                    f"Eff.Conc={eff_conc['label']:>7} | {status_str}"
                 )
                 await asyncio.sleep(1.0)
 
-    if not all_succ_results:
+    if not all_cell_results:
         print("\n❌ Benchmark finished with 0 successful requests.", file=sys.stderr)
         return 1
 
-    overall_avg_prefill = sum(r["prefill_speed"] for r in all_succ_results) / len(all_succ_results)
-    overall_avg_decode = sum(r["output_speed"] for r in all_succ_results) / len(all_succ_results)
-    overall_max_prefill = max(r["prefill_speed"] for r in all_succ_results)
-    overall_max_decode = max(r["output_speed"] for r in all_succ_results)
+    valid_prefill_cells = [c["prefill_speed"] for c in all_cell_results if c.get("prefill_speed", 0) > 0]
+    valid_decode_cells = [c["decode_tps"] for c in all_cell_results if not c.get("loop_detected") and c.get("decode_tps", 0) > 0]
+    overall_avg_prefill = sum(valid_prefill_cells) / len(valid_prefill_cells) if valid_prefill_cells else 0.0
+    overall_avg_decode = sum(valid_decode_cells) / len(valid_decode_cells) if valid_decode_cells else 0.0
+    overall_max_prefill = max(valid_prefill_cells, default=0.0)
+    overall_max_decode = max(valid_decode_cells, default=0.0)
     max_concurrency = max(concurrency_list)
 
     overall_vh = compute_verification_hash(

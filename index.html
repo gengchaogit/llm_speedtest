@@ -3381,23 +3381,92 @@
             return estimateTokenCount(systemPrompt) + estimateTokenCount(promptText);
         }
 
+        function safeSubtractNetworkLatencyMs(rawTimeMs, networkLatencyMs, maxRttRatio = 0.8) {
+            const raw = Math.max(Number(rawTimeMs) || 0, 1);
+            const rtt = Number(networkLatencyMs) || 0;
+            if (rtt <= 0) return { adjustedMs: raw, appliedRttMs: 0, skipped: false };
+            if (rtt >= raw * maxRttRatio) return { adjustedMs: raw, appliedRttMs: 0, skipped: true };
+            return { adjustedMs: Math.max(raw - rtt, 1), appliedRttMs: rtt, skipped: false };
+        }
+
         function buildPromptCalibration(promptText, actualPromptTokens, taskType = null) {
             if (!hasPositiveNumber(actualPromptTokens)) return null;
-            const estimatedPromptTokens = estimatePromptTokensForRequest(promptText, taskType);
-            const tokenOffset = Math.trunc(actualPromptTokens) - estimatedPromptTokens;
+            const resolvedTaskType = taskType || getSelectedTaskType();
+            const estimatedPromptTokens = estimatePromptTokensForRequest(promptText, resolvedTaskType);
+            const actualInt = Math.trunc(actualPromptTokens);
+            const tokenOffset = actualInt - estimatedPromptTokens;
             return {
                 source: 'warmup_usage',
+                taskType: resolvedTaskType,
                 estimatedPromptTokens,
-                actualPromptTokens: Math.trunc(actualPromptTokens),
+                actualPromptTokens: actualInt,
                 tokenOffset,
-                tokenRatio: Math.trunc(actualPromptTokens) / Math.max(estimatedPromptTokens, 1)
+                tokenScale: 1.0,
+                tokenRatio: actualInt / Math.max(estimatedPromptTokens, 1)
+            };
+        }
+
+        function updatePromptCalibrationFromStep(calibration, localEstimatedPromptTokens, actualPromptTokens, taskType = null) {
+            if (!hasPositiveNumber(localEstimatedPromptTokens) || !hasPositiveNumber(actualPromptTokens)) {
+                return calibration;
+            }
+            const resolvedTaskType = taskType || getSelectedTaskType();
+            const x2 = Number(localEstimatedPromptTokens);
+            const y2 = Number(actualPromptTokens);
+
+            if (!calibration || !hasPositiveNumber(calibration.estimatedPromptTokens) || !hasPositiveNumber(calibration.actualPromptTokens)) {
+                return {
+                    source: 'step_usage',
+                    taskType: resolvedTaskType,
+                    estimatedPromptTokens: Math.round(x2),
+                    actualPromptTokens: Math.round(y2),
+                    tokenOffset: Math.round(y2 - x2),
+                    tokenScale: 1.0,
+                    tokenRatio: y2 / Math.max(x2, 1)
+                };
+            }
+
+            const x1 = Number(calibration.estimatedPromptTokens);
+            const y1 = Number(calibration.actualPromptTokens);
+            const dx = x2 - x1;
+
+            if (dx >= 256) {
+                const rawScale = (y2 - y1) / dx;
+                if (rawScale >= 0.5 && rawScale <= 2.5) {
+                    const offset = y1 - rawScale * x1;
+                    return {
+                        source: 'affine_two_point',
+                        taskType: resolvedTaskType,
+                        estimatedPromptTokens: Math.round(x1),
+                        actualPromptTokens: Math.round(y1),
+                        latestEstimatedPromptTokens: Math.round(x2),
+                        latestActualPromptTokens: Math.round(y2),
+                        tokenScale: Number(rawScale.toFixed(4)),
+                        tokenOffset: Number(offset.toFixed(2)),
+                        tokenRatio: y2 / Math.max(x2, 1)
+                    };
+                }
+            }
+
+            return {
+                ...calibration,
+                source: 'step_usage',
+                taskType: resolvedTaskType,
+                latestEstimatedPromptTokens: Math.round(x2),
+                latestActualPromptTokens: Math.round(y2),
+                tokenOffset: Math.round(y2 - x2),
+                tokenScale: Number.isFinite(calibration.tokenScale) ? calibration.tokenScale : 1.0,
+                tokenRatio: y2 / Math.max(x2, 1)
             };
         }
 
         function applyPromptCalibration(estimatedPromptTokens, calibration) {
             const estimate = Math.max(Math.trunc(estimatedPromptTokens || 0), 1);
             if (!calibration || !Number.isFinite(calibration.tokenOffset)) return estimate;
-            return Math.max(Math.round(estimate + calibration.tokenOffset), 1);
+            const scale = (Number.isFinite(calibration.tokenScale) && calibration.tokenScale >= 0.5 && calibration.tokenScale <= 2.5)
+                ? calibration.tokenScale
+                : 1.0;
+            return Math.max(Math.round(estimate * scale + calibration.tokenOffset), 1);
         }
 
         function getResolvedPromptLength(length) {
@@ -3411,8 +3480,12 @@
             if (!calibration || !Number.isFinite(calibration.tokenOffset)) return resolvedLength;
             if (resolvedLength <= SHORT_PROMPT_MAX_LENGTH) return resolvedLength;
 
+            const scale = (Number.isFinite(calibration.tokenScale) && calibration.tokenScale >= 0.5 && calibration.tokenScale <= 2.5)
+                ? calibration.tokenScale
+                : 1.0;
             const systemTokens = estimateTokenCount(getSystemPromptForTask(taskType || getSelectedTaskType()));
-            const calibratedUserLength = Math.round(resolvedLength - systemTokens - calibration.tokenOffset);
+            const targetLocalTotal = (resolvedLength - calibration.tokenOffset) / scale;
+            const calibratedUserLength = Math.round(targetLocalTotal - systemTokens);
             return Math.max(BENCHMARK_SUFFIX_TOKEN_LENGTH, calibratedUserLength);
         }
 
@@ -3767,12 +3840,26 @@
                 return {
                     totalPromptTokens: 0,
                     totalOutputTokens: 0,
+                    totalCachedTokens: 0,
+                    totalUncachedPromptTokens: 0,
+                    promptCacheHitPct: 0,
+                    effectivePrefillSpeed: 0,
+                    serverPrefillSumMs: 0,
+                    pureComputePrefillSpeed: 0,
                     prefillDurationMs: 1,
                     decodeDurationMs: 1,
                     clientPrefillDurationMs: 1,
                     clientDecodeDurationMs: 1,
                     clientTotalDurationMs: 1,
                     clientHasPhaseBoundary: false,
+                    clientInferredParallelism: null,
+                    prefillInferredParallelism: null,
+                    decodeInferredParallelism: null,
+                    prefillDecodeOverlapMs: 0,
+                    prefillDecodeOverlapPct: 0,
+                    steadyDecodeWindowMs: 0,
+                    steadyDecodeSpeed: null,
+                    networkLatencySkipped: false,
                     prefillSource: 'client',
                     decodeSource: 'client',
                     warnings: [],
@@ -3787,8 +3874,22 @@
                 };
             }
 
+            const nReq = results.length;
             const totalPromptTokens = results.reduce((sum, result) => sum + (result.actualPromptTokens || 0), 0);
             const totalOutputTokens = results.reduce((sum, result) => sum + (result.outputTokens || 0), 0);
+            const totalCachedTokens = results.reduce((sum, result) => sum + Math.max(0, Math.trunc(result.cachedTokens || 0)), 0);
+            const totalUncachedPromptTokens = results.reduce((sum, result) => {
+                if (Number.isFinite(result.uncachedPromptTokens)) {
+                    return sum + Math.max(0, Math.trunc(result.uncachedPromptTokens));
+                }
+                const p = result.actualPromptTokens || 0;
+                const c = Math.min(p, Math.max(0, Math.trunc(result.cachedTokens || 0)));
+                return sum + Math.max(0, p - c);
+            }, 0);
+            const promptCacheHitPct = totalPromptTokens > 0
+                ? Number(((totalCachedTokens / totalPromptTokens) * 100).toFixed(1))
+                : 0;
+
             const warnings = [];
             const averageNetworkLatencyMs = getAverageNetworkLatencyMs(results.map(result => result.networkLatencyMs));
             const startTimes = results.map(result => Number(result.startTimestamp)).filter(Number.isFinite);
@@ -3796,85 +3897,185 @@
             const boundaryTimes = results
                 .map(result => Number(result.firstTokenTimestamp ?? result.boundaryTimestamp))
                 .filter(Number.isFinite);
-            const hasClientTimingWindow = startTimes.length === results.length && endTimes.length === results.length;
-            const hasClientPhaseBoundary = hasClientTimingWindow && boundaryTimes.length === results.length;
+            const hasClientTimingWindow = startTimes.length === nReq && endTimes.length === nReq;
+            const hasClientPhaseBoundary = hasClientTimingWindow && boundaryTimes.length === nReq;
             const minStartTime = startTimes.length > 0 ? Math.min(...startTimes) : 0;
             const maxEndTime = endTimes.length > 0 ? Math.max(...endTimes) : minStartTime + 1;
+            const minEndTime = endTimes.length > 0 ? Math.min(...endTimes) : maxEndTime;
             const maxBoundaryTime = hasClientPhaseBoundary ? Math.max(...boundaryTimes) : maxEndTime;
+            const minBoundaryTime = hasClientPhaseBoundary ? Math.min(...boundaryTimes) : maxEndTime;
             const minDecodeStartTime = hasClientPhaseBoundary ? Math.min(...boundaryTimes) : null;
-            const clientTotalDurationMs = hasClientTimingWindow ? Math.max((maxEndTime - minStartTime) - averageNetworkLatencyMs, 1) : null;
 
-            // Detect sustained staggered execution vs parallel burst
+            const rawClientTotalMs = hasClientTimingWindow ? Math.max(maxEndTime - minStartTime, 1) : null;
+            const totalRttRes = rawClientTotalMs !== null
+                ? safeSubtractNetworkLatencyMs(rawClientTotalMs, averageNetworkLatencyMs)
+                : null;
+            const clientTotalDurationMs = totalRttRes ? totalRttRes.adjustedMs : null;
+
+            // Detect sustained staggered execution vs parallel burst (not capped at hardcoded 2000ms)
             const startTimesSpread = (startTimes.length > 1 && Number.isFinite(minStartTime)) ? (Math.max(...startTimes) - minStartTime) : 0;
             const individualTtfts = results
                 .map(r => Number(r.ttftMs ?? (Number(r.firstTokenTimestamp) - Number(r.startTimestamp))))
                 .filter(v => Number.isFinite(v) && v > 0);
             const meanTtftMs = individualTtfts.length > 0 ? (individualTtfts.reduce((a, b) => a + b, 0) / individualTtfts.length) : null;
-            const isStaggeredSustained = startTimesSpread > 2000 && meanTtftMs !== null && meanTtftMs < 2000;
+            const isStaggeredSustained = startTimesSpread > 2000 && startTimesSpread > ((meanTtftMs ?? 0) * 1.5);
 
-            const clientPrefillDurationMs = hasClientTimingWindow
-                ? (isStaggeredSustained ? Math.max(meanTtftMs - averageNetworkLatencyMs, 1) : Math.max((maxBoundaryTime - minStartTime) - averageNetworkLatencyMs, 1))
+            const rawClientPrefillMs = hasClientTimingWindow
+                ? (isStaggeredSustained ? (meanTtftMs ?? 1) : Math.max(maxBoundaryTime - minStartTime, 1))
                 : null;
+            const prefillRttRes = rawClientPrefillMs !== null
+                ? safeSubtractNetworkLatencyMs(rawClientPrefillMs, averageNetworkLatencyMs)
+                : { adjustedMs: 1, appliedRttMs: 0, skipped: false };
+            const clientPrefillDurationMs = rawClientPrefillMs !== null ? prefillRttRes.adjustedMs : null;
             const clientDecodeDurationMs = hasClientPhaseBoundary ? Math.max(maxEndTime - minDecodeStartTime, 1) : null;
             const clientPrefillDurationForUse = clientPrefillDurationMs ?? 1;
             const clientDecodeDurationForUse = clientDecodeDurationMs ?? clientTotalDurationMs ?? 1;
             const clientTotalDurationForUse = clientTotalDurationMs ?? Math.max(clientPrefillDurationForUse + clientDecodeDurationForUse, 1);
 
-            const useServerPrefill = results.length > 0 && results.every(result =>
-                hasPositiveNumber(result.serverPrefillTimeMs ?? result.serverPrefillDurationMs)
-                && (result.prefillTimeSource === undefined || result.prefillTimeSource === 'server')
-            );
             const serverPrefillDurations = results
                 .map(result => result.serverPrefillTimeMs ?? result.serverPrefillDurationMs)
                 .filter(hasPositiveNumber);
-            let prefillDurationMs = useServerPrefill
-                ? Math.max(...serverPrefillDurations)
-                : clientPrefillDurationForUse;
-            let prefillSource = useServerPrefill ? 'server' : (averageNetworkLatencyMs > 0 ? 'client_latency_adjusted' : 'client');
-
-            const useServerDecode = results.length > 0 && results.every(result =>
-                hasPositiveNumber(result.serverDecodeTimeMs ?? result.serverOutputDurationMs)
-                && (result.outputTimeSource === undefined || result.outputTimeSource === 'server')
+            const useServerPrefill = serverPrefillDurations.length === nReq && results.every(result =>
+                result.prefillTimeSource === undefined || result.prefillTimeSource === 'server'
             );
+
             const serverDecodeDurations = results
                 .map(result => result.serverDecodeTimeMs ?? result.serverOutputDurationMs)
                 .filter(hasPositiveNumber);
-            let decodeDurationMs = useServerDecode
-                ? Math.max(...serverDecodeDurations)
-                : clientDecodeDurationForUse;
-            let decodeSource = useServerDecode ? 'server' : 'client';
+            const useServerDecode = serverDecodeDurations.length === nReq && results.every(result =>
+                result.outputTimeSource === undefined || result.outputTimeSource === 'server'
+            );
 
-            const hasConcurrentLlamaCppTimings = results.length > 1 && results.some(result => hasLlamaCppStyleTimings(result.usageInfo));
+            const serverPrefillSumMs = useServerPrefill ? serverPrefillDurations.reduce((sum, v) => sum + v, 0) : 0;
+            const serverPrefillMaxMs = useServerPrefill ? Math.max(...serverPrefillDurations) : 0;
+            const serverDecodeSumMs = useServerDecode ? serverDecodeDurations.reduce((sum, v) => sum + v, 0) : 0;
+            const serverDecodeMaxMs = useServerDecode ? Math.max(...serverDecodeDurations) : 0;
             const serverTotalDurationMs = [...serverPrefillDurations, ...serverDecodeDurations].reduce((sum, value) => sum + value, 0);
-            const inferredParallelism = hasConcurrentLlamaCppTimings && hasClientPhaseBoundary && serverTotalDurationMs > 0 && clientTotalDurationForUse > 0
-                ? Math.min(results.length, Math.max(1, serverTotalDurationMs / clientTotalDurationForUse))
-                : 0;
-            const hasLimitedServerParallelism = inferredParallelism > 0 && inferredParallelism < results.length * 0.8;
-            if (hasLimitedServerParallelism && useServerPrefill && serverPrefillDurations.length > 0) {
-                prefillDurationMs = clientPrefillDurationForUse;
-                prefillSource = 'client_llamacpp_timing_anomaly';
-                warnings.push({
-                    type: 'api_timing_mismatch',
-                    kind: 'prefill_timing',
-                    reason: 'llamacpp_limited_parallel_slots',
-                    apiTimeMs: Number(Math.max(...serverPrefillDurations).toFixed(2)),
-                    clientTimeMs: Number(clientPrefillDurationForUse.toFixed(2)),
-                    inferredParallelism: Number(inferredParallelism.toFixed(2)),
-                    configuredConcurrency: results.length
-                });
+            const pureComputePrefillSpeed = serverPrefillSumMs > 0 ? (totalPromptTokens / (serverPrefillSumMs / 1000)) : 0;
+
+            let clientInferredParallelism = (nReq > 1 && serverTotalDurationMs > 0 && clientTotalDurationForUse > 0)
+                ? Math.min(nReq, Math.max(1, serverTotalDurationMs / clientTotalDurationForUse))
+                : null;
+            let prefillInferredParallelism = null;
+            let decodeInferredParallelism = null;
+
+            // --- Per-phase Prefill resolution (engine-agnostic) ---
+            let prefillDurationMs = clientPrefillDurationForUse;
+            let prefillSource = prefillRttRes.appliedRttMs > 0 ? 'client_latency_adjusted' : 'client';
+            if (useServerPrefill) {
+                if (nReq === 1) {
+                    prefillDurationMs = serverPrefillMaxMs;
+                    prefillSource = 'server';
+                } else if (hasClientPhaseBoundary && clientPrefillDurationForUse > 0 && !isStaggeredSustained) {
+                    prefillInferredParallelism = Math.min(nReq, Math.max(1, serverPrefillSumMs / clientPrefillDurationForUse));
+                    const isPrefillSerialized = prefillInferredParallelism < nReq * 0.8
+                        || clientPrefillDurationForUse > serverPrefillMaxMs * 1.15;
+                    if (isPrefillSerialized) {
+                        prefillDurationMs = clientPrefillDurationForUse;
+                        prefillSource = 'client_prefill_serialized';
+                        warnings.push({
+                            type: 'api_timing_mismatch',
+                            kind: 'prefill_timing',
+                            reason: 'prefill_slots_serialized',
+                            apiTimeMs: Number(serverPrefillMaxMs.toFixed(2)),
+                            apiSumTimeMs: Number(serverPrefillSumMs.toFixed(2)),
+                            clientTimeMs: Number(clientPrefillDurationForUse.toFixed(2)),
+                            inferredParallelism: Number(prefillInferredParallelism.toFixed(2)),
+                            configuredConcurrency: nReq
+                        });
+                    } else {
+                        prefillDurationMs = serverPrefillMaxMs;
+                        prefillSource = 'server';
+                    }
+                } else if (!hasClientPhaseBoundary) {
+                    const parallelismEst = clientInferredParallelism ?? 1;
+                    if (parallelismEst < nReq * 0.8 && serverPrefillSumMs > 0) {
+                        prefillDurationMs = serverPrefillSumMs / Math.max(parallelismEst, 1);
+                        prefillSource = 'server_parallelism_adjusted';
+                        warnings.push({
+                            type: 'api_timing_mismatch',
+                            kind: 'prefill_timing',
+                            reason: 'non_streaming_parallelism_adjusted',
+                            apiTimeMs: Number(serverPrefillMaxMs.toFixed(2)),
+                            apiSumTimeMs: Number(serverPrefillSumMs.toFixed(2)),
+                            inferredParallelism: Number(parallelismEst.toFixed(2)),
+                            configuredConcurrency: nReq
+                        });
+                    } else {
+                        prefillDurationMs = serverPrefillMaxMs;
+                        prefillSource = 'server';
+                    }
+                } else {
+                    prefillDurationMs = serverPrefillMaxMs;
+                    prefillSource = 'server';
+                }
             }
-            if (hasLimitedServerParallelism && useServerDecode && serverDecodeDurations.length > 0) {
-                decodeDurationMs = clientDecodeDurationForUse;
-                decodeSource = 'client_llamacpp_timing_anomaly';
-                warnings.push({
-                    type: 'api_timing_mismatch',
-                    kind: 'decode_timing',
-                    reason: 'llamacpp_limited_parallel_slots',
-                    apiTimeMs: Number(Math.max(...serverDecodeDurations).toFixed(2)),
-                    clientTimeMs: Number(clientDecodeDurationForUse.toFixed(2)),
-                    inferredParallelism: Number(inferredParallelism.toFixed(2)),
-                    configuredConcurrency: results.length
-                });
+
+            // --- Per-phase Decode resolution (engine-agnostic) ---
+            let decodeDurationMs = clientDecodeDurationForUse;
+            let decodeSource = 'client';
+            if (useServerDecode) {
+                if (nReq === 1) {
+                    decodeDurationMs = serverDecodeMaxMs;
+                    decodeSource = 'server';
+                } else if (hasClientPhaseBoundary && clientDecodeDurationForUse > 0 && !isStaggeredSustained) {
+                    decodeInferredParallelism = Math.min(nReq, Math.max(1, serverDecodeSumMs / clientDecodeDurationForUse));
+                    if (decodeInferredParallelism < nReq * 0.8) {
+                        decodeDurationMs = clientDecodeDurationForUse;
+                        decodeSource = 'client_decode_serialized';
+                        warnings.push({
+                            type: 'api_timing_mismatch',
+                            kind: 'decode_timing',
+                            reason: 'decode_slots_serialized',
+                            apiTimeMs: Number(serverDecodeMaxMs.toFixed(2)),
+                            apiSumTimeMs: Number(serverDecodeSumMs.toFixed(2)),
+                            clientTimeMs: Number(clientDecodeDurationForUse.toFixed(2)),
+                            inferredParallelism: Number(decodeInferredParallelism.toFixed(2)),
+                            configuredConcurrency: nReq
+                        });
+                    } else {
+                        decodeDurationMs = serverDecodeMaxMs;
+                        decodeSource = 'server';
+                    }
+                } else {
+                    decodeDurationMs = serverDecodeMaxMs;
+                    decodeSource = 'server';
+                }
+            }
+
+            if (clientInferredParallelism === null && prefillInferredParallelism !== null) {
+                clientInferredParallelism = prefillInferredParallelism;
+            }
+
+            // --- Prefill / Decode overlap & steady-state decode window ---
+            let prefillDecodeOverlapMs = 0;
+            let prefillDecodeOverlapPct = 0;
+            let steadyDecodeWindowMs = 0;
+            let steadyDecodeSpeed = null;
+            if (nReq > 1 && hasClientPhaseBoundary && !isStaggeredSustained) {
+                prefillDecodeOverlapMs = Math.max(0, maxBoundaryTime - minBoundaryTime);
+                prefillDecodeOverlapPct = Number(Math.min(100, (prefillDecodeOverlapMs / Math.max(clientDecodeDurationForUse, 1)) * 100).toFixed(1));
+                steadyDecodeWindowMs = Math.max(0, minEndTime - maxBoundaryTime);
+                if (steadyDecodeWindowMs >= 500) {
+                    let steadyTokens = 0;
+                    results.forEach(r => {
+                        const tsList = Array.isArray(r.chunkTimestamps) ? r.chunkTimestamps : [];
+                        if (tsList.length === 0) return;
+                        let inWindow = 0;
+                        for (let i = 0; i < tsList.length; i++) {
+                            const ts = tsList[i];
+                            if (ts >= maxBoundaryTime && ts <= minEndTime) inWindow++;
+                        }
+                        if (inWindow > 0) {
+                            const outToks = Number(r.outputTokens) || tsList.length;
+                            const scale = outToks / Math.max(tsList.length, 1);
+                            steadyTokens += inWindow * scale;
+                        }
+                    });
+                    if (steadyTokens > 0) {
+                        steadyDecodeSpeed = Number((steadyTokens / (steadyDecodeWindowMs / 1000)).toFixed(2));
+                    }
+                }
             }
 
             // Effective Concurrency Ratio (X/Y)* & Queue Saturation Detection
@@ -3883,13 +4084,13 @@
                 .filter(d => Number.isFinite(d) && d > 0);
             const sumStreamDurations = clientStreamDurations.reduce((sum, v) => sum + v, 0);
             const totalWallSpanMs = hasClientTimingWindow ? Math.max(maxEndTime - minStartTime, 1) : clientTotalDurationForUse;
-            const generalInferredParallelism = (results.length > 1 && totalWallSpanMs > 0 && sumStreamDurations > 0)
-                ? Math.min(results.length, Math.max(1, sumStreamDurations / totalWallSpanMs))
-                : results.length;
-            const isSaturationDetected = results.length > 1 && generalInferredParallelism < results.length * 0.8;
+            const generalInferredParallelism = (nReq > 1 && totalWallSpanMs > 0 && sumStreamDurations > 0)
+                ? Math.min(nReq, Math.max(1, sumStreamDurations / totalWallSpanMs))
+                : nReq;
+            const isSaturationDetected = nReq > 1 && generalInferredParallelism < nReq * 0.8;
             const effectiveConcurrencyStr = isSaturationDetected
-                ? `(${Math.round(generalInferredParallelism)}/${results.length})*`
-                : `${results.length}/${results.length}`;
+                ? `(${Math.round(generalInferredParallelism)}/${nReq})*`
+                : `${nReq}/${nReq}`;
 
             // Check for Repetition Loop
             const hasConfirmedLoop = results.some(r => r.loopDetected === true);
@@ -3922,11 +4123,17 @@
             };
 
             let totalPrefillSpeed = 0;
-            if (isStaggeredSustained && individualTtfts.length > 0) {
-                const totalTtftSec = individualTtfts.reduce((sum, v) => sum + (v / 1000), 0);
-                totalPrefillSpeed = totalTtftSec > 0 ? (totalPromptTokens / totalTtftSec) : 0;
+            let effectivePrefillSpeed = 0;
+            if (isStaggeredSustained) {
+                const prefillDursSec = results
+                    .map(r => (Number(r.serverPrefillTimeMs ?? r.prefillTimeMs ?? r.ttftMs) || 0) / 1000)
+                    .filter(v => v > 0);
+                const sumPrefillSec = prefillDursSec.reduce((sum, v) => sum + v, 0);
+                totalPrefillSpeed = sumPrefillSec > 0 ? (totalPromptTokens / sumPrefillSec) : 0;
+                effectivePrefillSpeed = sumPrefillSec > 0 ? (totalUncachedPromptTokens / sumPrefillSec) : 0;
             } else {
                 totalPrefillSpeed = prefillDurationMs > 0 ? (totalPromptTokens / (prefillDurationMs / 1000)) : 0;
+                effectivePrefillSpeed = prefillDurationMs > 0 ? (totalUncachedPromptTokens / (prefillDurationMs / 1000)) : 0;
             }
             const totalOutputSpeed = hasConfirmedLoop
                 ? -3.0
@@ -3935,12 +4142,26 @@
             return {
                 totalPromptTokens,
                 totalOutputTokens,
+                totalCachedTokens,
+                totalUncachedPromptTokens,
+                promptCacheHitPct,
+                effectivePrefillSpeed,
+                serverPrefillSumMs: Number(serverPrefillSumMs.toFixed(2)),
+                pureComputePrefillSpeed: Number(pureComputePrefillSpeed.toFixed(2)),
                 prefillDurationMs: Math.max(prefillDurationMs, 1),
                 decodeDurationMs: Math.max(decodeDurationMs, 1),
                 clientPrefillDurationMs,
                 clientDecodeDurationMs,
                 clientTotalDurationMs,
                 clientHasPhaseBoundary: hasClientPhaseBoundary,
+                clientInferredParallelism: clientInferredParallelism !== null ? Number(clientInferredParallelism.toFixed(2)) : null,
+                prefillInferredParallelism: prefillInferredParallelism !== null ? Number(prefillInferredParallelism.toFixed(2)) : null,
+                decodeInferredParallelism: decodeInferredParallelism !== null ? Number(decodeInferredParallelism.toFixed(2)) : null,
+                prefillDecodeOverlapMs: Number(prefillDecodeOverlapMs.toFixed(2)),
+                prefillDecodeOverlapPct,
+                steadyDecodeWindowMs: Number(steadyDecodeWindowMs.toFixed(2)),
+                steadyDecodeSpeed,
+                networkLatencySkipped: Boolean(prefillRttRes.skipped),
                 prefillSource,
                 decodeSource,
                 warnings,
@@ -4784,10 +5005,12 @@
                 }
 
                 try {
+                    const attemptStartMs = performance.now();
                     const response = await fetch(apiUrl, {
                         ...fetchOptions,
                         signal: controller.signal
                     });
+                    try { response._monotonicStartMs = attemptStartMs; } catch (e) {}
 
                     clearTimeout(timeoutId); // Success, clear timeout
                     if (activeTestAbortController && activeTestAbortController.signal) {
@@ -5366,6 +5589,54 @@
                     ? '检测到 llama.cpp 并发 timing 统计疑似异常，本行已使用客户端本地时间戳重算。'
                     : 'llama.cpp concurrent timing looked abnormal, so this row uses client-side timestamps.', '', 0);
             }
+            if (prefillSource === 'client_prefill_serialized') {
+                addRow(labels.note, isZh
+                    ? '检测到多并发 Prefill 阶段存在串行/受限并行，已改用客户端壁钟时间作为 Prefill 耗时，避免并发虚高。'
+                    : 'Serialized or partially serialized prefill was detected under concurrency; client wall-clock duration is used to avoid inflated prefill throughput.', '', 0);
+            }
+            if (decodeSource === 'client_decode_serialized') {
+                addRow(labels.note, isZh
+                    ? '检测到多并发 Decode 阶段存在串行/受限并行，已改用客户端壁钟时间作为 Decode 耗时。'
+                    : 'Serialized or partially serialized decode was detected under concurrency; client wall-clock duration is used.', '', 0);
+            }
+            if (prefillSource === 'server_parallelism_adjusted') {
+                addRow(labels.note, isZh
+                    ? '非流式多并发缺少首 token 边界，已根据 server timing 与总壁钟时间推断的并行度修正 Prefill 耗时。'
+                    : 'Non-streaming concurrency lacks first-token boundaries; prefill duration is adjusted by inferred server parallelism.', '', 0);
+            }
+
+            const totalCachedTokens = firstFiniteNumber(local.totalCachedTokens, local.total_cached_tokens);
+            const promptCacheHitPct = firstFiniteNumber(local.promptCacheHitPct, local.prompt_cache_hit_pct);
+            const effectivePrefillSpeed = firstFiniteNumber(local.effectivePrefillSpeed, local.effective_prefill_speed);
+            const pureComputePrefillSpeed = firstFiniteNumber(local.pureComputePrefillSpeed, local.pure_compute_prefill_speed);
+            const prefillDecodeOverlapMs = firstFiniteNumber(local.prefillDecodeOverlapMs, local.prefill_decode_overlap_ms);
+            const prefillDecodeOverlapPct = firstFiniteNumber(local.prefillDecodeOverlapPct, local.prefill_decode_overlap_pct);
+            const steadyDecodeWindowMs = firstFiniteNumber(local.steadyDecodeWindowMs, local.steady_decode_window_ms);
+            const steadyDecodeSpeed = firstFiniteNumber(local.steadyDecodeSpeed, local.steady_decode_speed);
+            const prefillInferredParallelism = firstFiniteNumber(local.prefillInferredParallelism, local.prefill_inferred_parallelism);
+            const decodeInferredParallelism = firstFiniteNumber(local.decodeInferredParallelism, local.decode_inferred_parallelism);
+
+            if (totalCachedTokens !== null && totalCachedTokens > 0) {
+                addRow(isZh ? 'Prefix Cache 命中' : 'Prefix cache hit', `${formatLocalMetric(totalCachedTokens, 0)} tokens (${formatLocalMetric(promptCacheHitPct ?? 0, 1)}%)`, '', 0);
+                if (effectivePrefillSpeed !== null && effectivePrefillSpeed > 0) {
+                    addRow(isZh ? '有效新算 Prefill 吞吐' : 'Effective uncached prefill', effectivePrefillSpeed, ' tokens/s');
+                }
+            }
+            if (prefillSource === 'client_prefill_serialized' && pureComputePrefillSpeed !== null && pureComputePrefillSpeed > 0) {
+                addRow(isZh ? '纯计算 Prefill 吞吐 (server sum)' : 'Pure compute prefill (server sum)', pureComputePrefillSpeed, ' tokens/s');
+            }
+            if (prefillDecodeOverlapMs !== null && prefillDecodeOverlapMs > 0) {
+                addRow(isZh ? 'P/D 阶段重叠' : 'P/D overlap', `${formatLocalMetric(prefillDecodeOverlapMs, 1)} ms (${formatLocalMetric(prefillDecodeOverlapPct ?? 0, 1)}%)`, '', 0);
+            }
+            if (steadyDecodeSpeed !== null && steadyDecodeSpeed > 0) {
+                addRow(isZh ? '稳态 Decode 吞吐' : 'Steady decode throughput', `${formatLocalMetric(steadyDecodeSpeed, 2)} tokens/s (${formatLocalMetric(steadyDecodeWindowMs ?? 0, 0)} ms)`, '', 0);
+            }
+            if (prefillInferredParallelism !== null && prefillInferredParallelism > 0 && (configuredConcurrency === null || configuredConcurrency > 1)) {
+                addRow(isZh ? 'Prefill 推断并行度' : 'Prefill inferred parallelism', `${formatLocalMetric(prefillInferredParallelism)}/${configuredConcurrency ?? 'N/A'}`, '', 0);
+            }
+            if (decodeInferredParallelism !== null && decodeInferredParallelism > 0 && (configuredConcurrency === null || configuredConcurrency > 1)) {
+                addRow(isZh ? 'Decode 推断并行度' : 'Decode inferred parallelism', `${formatLocalMetric(decodeInferredParallelism)}/${configuredConcurrency ?? 'N/A'}`, '', 0);
+            }
 
             return `<div class="detail-section">
                 <div class="detail-section-title">${labels.section}</div>
@@ -5380,6 +5651,15 @@
                 usage.prompt_tokens,
                 usage.input_tokens,
                 usage.prompt_eval_count
+            );
+            const cachedTokens = pickBestTokenValue(
+                usage.prompt_tokens_details?.cached_tokens,
+                usage.prompt_cache_hit_tokens,
+                usage.cached_tokens
+            );
+            const cacheMissTokens = pickBestTokenValue(
+                usage.prompt_cache_miss_tokens,
+                usage.prompt_tokens_details?.uncached_tokens
             );
             const completionTokens = pickBestTokenValue(
                 usage.completion_tokens,
@@ -5419,8 +5699,19 @@
                 outputTokens = totalTokens - promptTokens;
             }
 
+            let uncachedPromptTokens = null;
+            if (cacheMissTokens !== null && promptTokens !== null) {
+                uncachedPromptTokens = Math.min(promptTokens, Math.max(0, cacheMissTokens));
+            } else if (promptTokens !== null && cachedTokens !== null) {
+                uncachedPromptTokens = Math.max(0, promptTokens - Math.min(promptTokens, Math.max(0, cachedTokens)));
+            } else if (promptTokens !== null) {
+                uncachedPromptTokens = promptTokens;
+            }
+
             return {
                 promptTokens,
+                cachedTokens,
+                uncachedPromptTokens,
                 completionTokens,
                 reasoningTokens,
                 outputTokens,
@@ -5622,6 +5913,14 @@
                     const timingWarning = (aggregateMetrics.warnings || []).find(warning => warning.type === 'api_timing_mismatch');
                     const localEstimatedPromptTotal = concurrencyResults.reduce((sum, res) => sum + (res.localEstimatedPromptTokens || res.estimatedPromptTokens || 0), 0);
                     const localEstimatedOutputTotal = concurrencyResults.reduce((sum, res) => sum + (res.localEstimatedOutputTokens || 0), 0);
+                    if (localEstimatedPromptTotal > 0 && avgActualPromptTokens > 0) {
+                        promptCalibration = updatePromptCalibrationFromStep(
+                            promptCalibration,
+                            localEstimatedPromptTotal / concurrencyResults.length,
+                            avgActualPromptTokens,
+                            resolvedTaskType
+                        );
+                    }
                     const localPrefillSpeed = hasPositiveNumber(localEstimatedPromptTotal) && hasPositiveNumber(aggregateMetrics.clientPrefillDurationMs)
                         ? localEstimatedPromptTotal / (aggregateMetrics.clientPrefillDurationMs / 1000)
                         : null;
@@ -5660,6 +5959,17 @@
                         localCalculation: {
                             totalPromptTokens,
                             totalOutputTokens,
+                            totalCachedTokens: aggregateMetrics.totalCachedTokens || 0,
+                            totalUncachedPromptTokens: aggregateMetrics.totalUncachedPromptTokens || 0,
+                            promptCacheHitPct: aggregateMetrics.promptCacheHitPct || 0,
+                            effectivePrefillSpeed: aggregateMetrics.effectivePrefillSpeed || 0,
+                            pureComputePrefillSpeed: aggregateMetrics.pureComputePrefillSpeed || 0,
+                            prefillDecodeOverlapMs: aggregateMetrics.prefillDecodeOverlapMs || 0,
+                            prefillDecodeOverlapPct: aggregateMetrics.prefillDecodeOverlapPct || 0,
+                            steadyDecodeWindowMs: aggregateMetrics.steadyDecodeWindowMs || 0,
+                            steadyDecodeSpeed: aggregateMetrics.steadyDecodeSpeed ?? null,
+                            prefillInferredParallelism: aggregateMetrics.prefillInferredParallelism ?? null,
+                            decodeInferredParallelism: aggregateMetrics.decodeInferredParallelism ?? null,
                             localEstimatedPromptTokens: localEstimatedPromptTotal,
                             localEstimatedOutputTokens: localEstimatedOutputTotal,
                             prefillDurationMs,
@@ -5731,6 +6041,25 @@
                     console.log('[Debug] OpenAI resultEntry.usageInfo:', resultEntry.usageInfo);
 
                     cells[0].textContent = resultEntry.promptLength; //  更新为实际token数
+                    const oaiTooltipParts = [];
+                    if (Number.isFinite(avgActualPromptTokens) && avgActualPromptTokens > 0) {
+                        oaiTooltipParts.push(`实际 Prompt Tokens: ${Math.round(avgActualPromptTokens)}`);
+                    }
+                    if ((aggregateMetrics.promptCacheHitPct || 0) > 0) {
+                        oaiTooltipParts.push(`Prefix Cache 命中: ${aggregateMetrics.promptCacheHitPct.toFixed(1)}% (有效 Prefill: ${(aggregateMetrics.effectivePrefillSpeed || 0).toFixed(1)} t/s)`);
+                    }
+                    if ((aggregateMetrics.pureComputePrefillSpeed || 0) > 0 && aggregateMetrics.prefillSource === 'client_prefill_serialized') {
+                        oaiTooltipParts.push(`纯计算 Prefill: ${aggregateMetrics.pureComputePrefillSpeed.toFixed(1)} t/s`);
+                    }
+                    if ((aggregateMetrics.prefillDecodeOverlapPct || 0) > 0) {
+                        oaiTooltipParts.push(`P/D 重叠: ${aggregateMetrics.prefillDecodeOverlapPct.toFixed(1)}%`);
+                    }
+                    if (Number.isFinite(aggregateMetrics.steadyDecodeSpeed) && aggregateMetrics.steadyDecodeSpeed > 0) {
+                        oaiTooltipParts.push(`稳态 Decode: ${aggregateMetrics.steadyDecodeSpeed.toFixed(1)} t/s`);
+                    }
+                    if (oaiTooltipParts.length > 0) {
+                        cells[0].title = oaiTooltipParts.join('\n');
+                    }
                     cells[1].textContent = resultEntry.prefillTimeMs;
                     cells[2].textContent = resultEntry.prefillSpeed;
                     cells[3].textContent = resultEntry.outputTokens;
@@ -5781,14 +6110,16 @@
 
         async function executeAndMeasureRequest(apiUrl, fetchOptions, timeout, promptLength, promptTokenEstimate = null, networkLatencyMs = 0, networkLatencySampleCount = 0) {
 
-            const startTime = performance.now();
+            let startTime = performance.now();
             let firstTokenTime = null;
             let lastTokenArrival = null;
             const chunkArrivalIntervals = [];
+            const chunkTimestamps = [];
             let outputContent = '';
             let reasoningContent = ''; //  单独统计reasoning内容
             let actualOutputTokensFromUsage = null; //  从usage获取的输出token数（支持思考模型）
             let actualPromptTokensFromUsage = null; //  从usage获取的实际prompt token数
+            let cachedTokensFromUsage = null;
             let reasoningChunkCount = 0; //  统计reasoning chunk数量（用于fallback）
             let contentChunkCount = 0;   //  统计content chunk数量（用于fallback）
             let serverPrefillTimeMs = null; //  服务器返回的prefill真实处理时间
@@ -5803,6 +6134,9 @@
             }
 
             const response = await createFetchPromiseWithRetry(apiUrl, fetchOptions, timeout, 3, 1500);
+            if (Number.isFinite(response?._monotonicStartMs)) {
+                startTime = response._monotonicStartMs;
+            }
 
             if (!response.ok) {
                 const errorText = await response.text();
@@ -5812,6 +6146,7 @@
             const reader = response.body.getReader();
             const decoder = new TextDecoder();
             let reading = true;
+            let sseLineBuffer = '';
 
             while (reading) {
                 if (!isTestingRunning || (activeTestAbortController && activeTestAbortController.signal.aborted)) {
@@ -5821,35 +6156,49 @@
                 }
                 const { value, done } = await reader.read();
                 if (done) {
+                    sseLineBuffer += decoder.decode();
                     reading = false;
-                    break;
+                } else {
+                    sseLineBuffer += decoder.decode(value, { stream: true });
                 }
 
-                const chunk = decoder.decode(value, { stream: true });
-                const lines = chunk.split('\n').filter(line => line.trim() !== '');
+                const rawLines = sseLineBuffer.split(/\r?\n/);
+                sseLineBuffer = done ? '' : (rawLines.pop() ?? '');
+                const lines = rawLines.filter(line => line.trim() !== '');
 
                 for (const line of lines) {
                     // 处理OpenAI SSE格式和Ollama JSON格式
                     let jsonLine;
-                    if (line.startsWith('data: ')) {
-                        if (line.includes('[DONE]')) {
+                    const trimmed = line.trim();
+                    if (trimmed.startsWith(':')) {
+                        // SSE keep-alive comment
+                        continue;
+                    }
+                    if (trimmed.startsWith('data:')) {
+                        const ssePayload = trimmed.slice(5).trim();
+                        if (ssePayload === '[DONE]') {
                             console.log('[Stream] 收到 [DONE]');
+                            reading = false;
                             break;
                         }
-                        jsonLine = line.replace('data: ', '');
+                        jsonLine = ssePayload;
                     } else {
                         // Ollama直接返回JSON，不需要处理SSE格式
-                        jsonLine = line.trim();
+                        jsonLine = trimmed;
                     }
 
                     if (jsonLine) {
                         try {
                             const data = JSON.parse(jsonLine);
 
+                            if (data.error) {
+                                const errMsg = typeof data.error === 'string' ? data.error : (data.error.message || JSON.stringify(data.error));
+                                throw new Error(`Stream 错误: ${errMsg}`);
+                            }
+
                             // 检查ollama的done字段
                             if (data.done === true) {
                                 console.log('[Stream] Ollama返回done=true');
-                                // 继续处理这个chunk（包含最终的timing信息）
                             }
 
                             //  解析usage字段（流式响应的最后一个chunk会包含）
@@ -5863,33 +6212,29 @@
                                 if (hasPositiveNumber(usageStats.promptTokens)) {
                                     actualPromptTokensFromUsage = usageStats.promptTokens;
                                 }
+                                if (usageStats.cachedTokens !== null && usageStats.cachedTokens !== undefined) {
+                                    cachedTokensFromUsage = Math.max(0, Math.trunc(usageStats.cachedTokens));
+                                }
 
                                 // 保存完整的usage对象用于详情展示（包含所有可能的字段）
                                 usageInfo = { ...data.usage };
-                                // 如果存在timings字段，也合并进去
-                                if (data.timings) {
-                                    usageInfo.timings = { ...data.timings };
-                                }
-                                console.log('[Debug] 捕获到usageInfo:', JSON.stringify(usageInfo, null, 2));
 
-                                console.log(`[Token统计] prompt: ${prompt}, completion: ${completion}, reasoning: ${reasoning}, 输出总计: ${actualOutputTokensFromUsage}`);
+                                console.log(`[Token统计] prompt: ${prompt}, completion: ${completion}, reasoning: ${reasoning}, cached: ${cachedTokensFromUsage ?? 0}, 输出总计: ${actualOutputTokensFromUsage}`);
 
-                                //  尝试提取服务器的真实处理时间（llama.cpp扩展字段）
-                                // 可能的字段名：timings, prompt_eval_duration, eval_duration等
                                 if (data.usage.prompt_eval_duration) {
-                                    // llama.cpp格式：纳秒
                                     serverPrefillTimeMs = data.usage.prompt_eval_duration / 1_000_000;
                                 } else if (data.usage.prompt_eval_time) {
-                                    // 可能是毫秒
                                     serverPrefillTimeMs = data.usage.prompt_eval_time;
+                                } else if (data.usage.prompt_time) {
+                                    serverPrefillTimeMs = data.usage.prompt_time * 1000;
                                 }
 
                                 if (data.usage.eval_duration) {
-                                    // llama.cpp格式：纳秒
                                     serverDecodeTimeMs = data.usage.eval_duration / 1_000_000;
                                 } else if (data.usage.eval_time) {
-                                    // 可能是毫秒
                                     serverDecodeTimeMs = data.usage.eval_time;
+                                } else if (data.usage.completion_time) {
+                                    serverDecodeTimeMs = data.usage.completion_time * 1000;
                                 }
 
                                 if (serverPrefillTimeMs && serverDecodeTimeMs) {
@@ -5897,25 +6242,26 @@
                                 }
                             }
 
-                            //  检查顶层的timings字段（某些实现可能放在这里）
-                            if (data.timings) {
-                                // 尝试多种字段名
+                            //  总是合并独立的顶层 timings 字段（llama.cpp / basalt 常见独立 chunk）
+                            if (data.timings && typeof data.timings === 'object') {
+                                usageInfo = usageInfo ? { ...usageInfo, timings: { ...data.timings } } : { timings: { ...data.timings } };
+                                if (cachedTokensFromUsage === null && data.timings.cache_n != null && Number.isFinite(Number(data.timings.cache_n))) {
+                                    cachedTokensFromUsage = Math.max(0, Math.trunc(Number(data.timings.cache_n)));
+                                }
                                 if (!serverPrefillTimeMs) {
                                     if (data.timings.prompt_eval_duration) {
-                                        serverPrefillTimeMs = data.timings.prompt_eval_duration / 1_000_000; // 纳秒转毫秒
+                                        serverPrefillTimeMs = data.timings.prompt_eval_duration / 1_000_000;
                                     } else if (data.timings.prompt_ms) {
-                                        serverPrefillTimeMs = data.timings.prompt_ms; // 已经是毫秒
+                                        serverPrefillTimeMs = data.timings.prompt_ms;
                                     }
                                 }
-
                                 if (!serverDecodeTimeMs) {
                                     if (data.timings.eval_duration) {
-                                        serverDecodeTimeMs = data.timings.eval_duration / 1_000_000; // 纳秒转毫秒
+                                        serverDecodeTimeMs = data.timings.eval_duration / 1_000_000;
                                     } else if (data.timings.predicted_ms) {
-                                        serverDecodeTimeMs = data.timings.predicted_ms; // 已经是毫秒
+                                        serverDecodeTimeMs = data.timings.predicted_ms;
                                     }
                                 }
-
                                 if (serverPrefillTimeMs && serverDecodeTimeMs) {
                                     console.log(`[服务器Timing] Prefill: ${serverPrefillTimeMs.toFixed(2)}ms, Decode: ${serverDecodeTimeMs.toFixed(2)}ms (来自timings字段)`);
                                 }
@@ -6031,6 +6377,7 @@
 
                             if (contentText) {
                                 const arrivalTime = performance.now();
+                                chunkTimestamps.push(arrivalTime);
                                 if (!firstTokenTime) {
                                     firstTokenTime = arrivalTime;
                                     lastTokenArrival = arrivalTime;
@@ -6145,15 +6492,21 @@
                 }
 
                 const latencyAdjustmentMs = hasPositiveNumber(networkLatencyMs) ? networkLatencyMs : 0;
-                const clientPrefillTimeMs = Math.max((firstTokenTime - startTime) - latencyAdjustmentMs, 1);
+                const prefillRttRes = safeSubtractNetworkLatencyMs(firstTokenTime - startTime, latencyAdjustmentMs);
+                const totalRttRes = safeSubtractNetworkLatencyMs(endTime - startTime, latencyAdjustmentMs);
+                const clientPrefillTimeMs = prefillRttRes.adjustedMs;
                 const clientOutputTimeMs = Math.max(endTime - firstTokenTime, 1);
                 let useServerPrefillTiming = hasPositiveNumber(serverPrefillTimeMs);
                 let useServerDecodeTiming = hasPositiveNumber(serverDecodeTimeMs);
                 prefillTimeMs = useServerPrefillTiming ? serverPrefillTimeMs : clientPrefillTimeMs;
                 outputTimeMs = useServerDecodeTiming ? serverDecodeTimeMs : clientOutputTimeMs;
-                const prefillTimeSource = useServerPrefillTiming ? 'server' : (latencyAdjustmentMs > 0 ? 'client_latency_adjusted' : 'client');
+                const prefillTimeSource = useServerPrefillTiming ? 'server' : (prefillRttRes.appliedRttMs > 0 ? 'client_latency_adjusted' : 'client');
                 const outputTimeSource = useServerDecodeTiming ? 'server' : 'client';
+                const safeCachedTokens = Math.min(actualPromptTokens, Math.max(0, Math.trunc(cachedTokensFromUsage || 0)));
+                const uncachedPromptTokens = Math.max(0, actualPromptTokens - safeCachedTokens);
+                const promptCacheHitPct = actualPromptTokens > 0 ? Number(((safeCachedTokens / actualPromptTokens) * 100).toFixed(1)) : 0;
                 const prefillSpeed = (actualPromptTokens / (prefillTimeMs / 1000));
+                const effectivePrefillSpeed = (uncachedPromptTokens / (prefillTimeMs / 1000));
                 let outputSpeed = receivedTokens > 0 ? (receivedTokens / (outputTimeMs / 1000)) : 0;
                 if (loopDetector.loopDetected) {
                     outputSpeed = -3.0;
@@ -6169,6 +6522,10 @@
                 return {
                     prefillTimeMs,
                     prefillSpeed,
+                    effectivePrefillSpeed,
+                    cachedTokens: safeCachedTokens,
+                    uncachedPromptTokens,
+                    promptCacheHitPct,
                     outputTokens: receivedTokens,
                     outputTimeMs,
                     outputSpeed,
@@ -6177,10 +6534,12 @@
                     prefillTimeSource,
                     outputTimeSource,
                     networkLatencyMs: latencyAdjustmentMs,
+                    effectiveNetworkLatencyMs: prefillRttRes.appliedRttMs,
+                    networkLatencySkipped: prefillRttRes.skipped,
                     networkLatencySampleCount,
                     clientPrefillTimeMs,
                     clientDecodeTimeMs: clientOutputTimeMs,
-                    clientTotalTimeMs: Math.max((endTime - startTime) - latencyAdjustmentMs, 1),
+                    clientTotalTimeMs: totalRttRes.adjustedMs,
                     clientHasPhaseBoundary: true,
                     localEstimatedPromptTokens: localPromptEstimate,
                     localEstimatedOutputTokens: localOutputEstimate,
@@ -6198,6 +6557,7 @@
                     ttftMs,
                     itlMean,
                     chunkArrivalIntervals,
+                    chunkTimestamps,
                     loopDetected: loopDetector.loopDetected,
                     loopDetails: loopDetector.confirmedDetails
                 };
@@ -6499,7 +6859,7 @@
                             "top_p": parseFloat(top_p),
                             "repeat_penalty": 1.1 // 合并 presence 和 frequency (Ollama 不区分)
                         },
-                        "stream": false
+                        "stream": true
                     };
 
                     // 使用带重试的 fetch
@@ -6511,38 +6871,29 @@
                         body: JSON.stringify(requestBody)
                     };
 
-                    const requestStartTime = performance.now();
-                    const fetchPromise = createFetchPromiseWithRetry(apiUrl, fetchOptions, timeout, 3, 1500);
-                    requests.push(fetchPromise.then(response => ({ response, promptTokenEstimate, requestStartTime })));
+                    requests.push(
+                        executeAndMeasureRequest(
+                            apiUrl,
+                            fetchOptions,
+                            timeout,
+                            length,
+                            promptTokenEstimate,
+                            networkLatencyMs,
+                            latencySamples.length
+                        )
+                    );
                 }
 
                 try {
                     const responses = await Promise.allSettled(requests);
-                    const processPromises = [];
+                    const concurrencyResults = [];
                     let failedMessages = [];
 
                     for (const result of responses) {
-                        if (result.status === 'fulfilled' && result.value.response?.ok) {
-                            processPromises.push(processOllamaResponse(result.value.response, length, result.value.promptTokenEstimate, networkLatencyMs, latencySamples.length, result.value.requestStartTime));
-                        } else {
-                            if (result.status === 'rejected') {
-                                failedMessages.push(result.reason.message);
-                            } else {
-                                const response = result.value?.response || result.value;
-                                failedMessages.push(`HTTP ${response?.status}`);
-                            }
-                        }
-                    }
-
-                    // (v1.8 bug fix) 等待所有成功的响应被处理
-                    const concurrencyResults = [];
-                    const processedResponses = await Promise.allSettled(processPromises);
-
-                    for (const result of processedResponses) {
                         if (result.status === 'fulfilled') {
                             concurrencyResults.push(result.value);
                         } else {
-                            failedMessages.push(result.reason.message);
+                            failedMessages.push(result.reason?.message || 'Unknown error');
                         }
                     }
 
@@ -6617,6 +6968,14 @@
                     const timingWarning = (aggregateMetrics.warnings || []).find(warning => warning.type === 'api_timing_mismatch');
                     const localEstimatedPromptTotal = concurrencyResults.reduce((sum, res) => sum + (res.localEstimatedPromptTokens || res.estimatedPromptTokens || 0), 0);
                     const localEstimatedOutputTotal = concurrencyResults.reduce((sum, res) => sum + (res.localEstimatedOutputTokens || 0), 0);
+                    if (localEstimatedPromptTotal > 0 && avgActualPromptTokens > 0) {
+                        promptCalibration = updatePromptCalibrationFromStep(
+                            promptCalibration,
+                            localEstimatedPromptTotal / concurrencyResults.length,
+                            avgActualPromptTokens,
+                            resolvedTaskType
+                        );
+                    }
                     const localPrefillSpeed = hasPositiveNumber(localEstimatedPromptTotal) && hasPositiveNumber(aggregateMetrics.clientPrefillDurationMs)
                         ? localEstimatedPromptTotal / (aggregateMetrics.clientPrefillDurationMs / 1000)
                         : null;
@@ -6687,6 +7046,17 @@
                         localCalculation: {
                             totalPromptTokens,
                             totalOutputTokens,
+                            totalCachedTokens: aggregateMetrics.totalCachedTokens || 0,
+                            totalUncachedPromptTokens: aggregateMetrics.totalUncachedPromptTokens || 0,
+                            promptCacheHitPct: aggregateMetrics.promptCacheHitPct || 0,
+                            effectivePrefillSpeed: aggregateMetrics.effectivePrefillSpeed || 0,
+                            pureComputePrefillSpeed: aggregateMetrics.pureComputePrefillSpeed || 0,
+                            prefillDecodeOverlapMs: aggregateMetrics.prefillDecodeOverlapMs || 0,
+                            prefillDecodeOverlapPct: aggregateMetrics.prefillDecodeOverlapPct || 0,
+                            steadyDecodeWindowMs: aggregateMetrics.steadyDecodeWindowMs || 0,
+                            steadyDecodeSpeed: aggregateMetrics.steadyDecodeSpeed ?? null,
+                            prefillInferredParallelism: aggregateMetrics.prefillInferredParallelism ?? null,
+                            decodeInferredParallelism: aggregateMetrics.decodeInferredParallelism ?? null,
                             localEstimatedPromptTokens: localEstimatedPromptTotal,
                             localEstimatedOutputTokens: localEstimatedOutputTotal,
                             prefillDurationMs: maxPrefillDurationMs,
@@ -6729,6 +7099,25 @@
                     console.log('[Debug] Ollama resultEntry.usageInfo:', resultEntry.usageInfo);
 
                     cells[0].textContent = resultEntry.promptLength; //  更新为实际token数
+                    const oaiTooltipParts = [];
+                    if (Number.isFinite(avgActualPromptTokens) && avgActualPromptTokens > 0) {
+                        oaiTooltipParts.push(`实际 Prompt Tokens: ${Math.round(avgActualPromptTokens)}`);
+                    }
+                    if ((aggregateMetrics.promptCacheHitPct || 0) > 0) {
+                        oaiTooltipParts.push(`Prefix Cache 命中: ${aggregateMetrics.promptCacheHitPct.toFixed(1)}% (有效 Prefill: ${(aggregateMetrics.effectivePrefillSpeed || 0).toFixed(1)} t/s)`);
+                    }
+                    if ((aggregateMetrics.pureComputePrefillSpeed || 0) > 0 && aggregateMetrics.prefillSource === 'client_prefill_serialized') {
+                        oaiTooltipParts.push(`纯计算 Prefill: ${aggregateMetrics.pureComputePrefillSpeed.toFixed(1)} t/s`);
+                    }
+                    if ((aggregateMetrics.prefillDecodeOverlapPct || 0) > 0) {
+                        oaiTooltipParts.push(`P/D 重叠: ${aggregateMetrics.prefillDecodeOverlapPct.toFixed(1)}%`);
+                    }
+                    if (Number.isFinite(aggregateMetrics.steadyDecodeSpeed) && aggregateMetrics.steadyDecodeSpeed > 0) {
+                        oaiTooltipParts.push(`稳态 Decode: ${aggregateMetrics.steadyDecodeSpeed.toFixed(1)} t/s`);
+                    }
+                    if (oaiTooltipParts.length > 0) {
+                        cells[0].title = oaiTooltipParts.join('\n');
+                    }
                     cells[1].textContent = resultEntry.prefillTimeMs;
                     cells[2].textContent = resultEntry.prefillSpeed;
                     cells[3].textContent = resultEntry.outputTokens;
@@ -6792,13 +7181,12 @@
                 throw new Error(`Ollama 错误: ${data.error}`);
             }
 
-            // 兼容缺少 duration 字段的情况（如兼容 API 或缓存命中）
-            let prefillDurationMs = 1;
-            if (data.prompt_eval_duration != null) {
+            // 兼容缺少 duration 字段的情况（如兼容 API 或缓存命中），不再硬编码 1ms
+            let prefillDurationMs = clientTotalTimeMs;
+            if (hasPositiveNumber(data.prompt_eval_duration)) {
                 prefillDurationMs = Math.max(data.prompt_eval_duration / 1_000_000, 1);
             } else {
-                console.warn("[Ollama] 响应中缺少 prompt_eval_duration，回退为 1ms");
-                data.prompt_eval_duration = 1_000_000; // 1ms (in ns) fallback
+                console.warn("[Ollama] 响应中缺少 prompt_eval_duration，回退为客户端耗时估算");
             }
 
             if (data.eval_duration == null) {
@@ -8030,6 +8418,10 @@
             let saturationPoint = null;
             const matrixGrid = [];
             const allCells = [];
+            let promptCalibration = null;
+            if (totalCells > 0) {
+                promptCalibration = await sendWarmupRequest(apiUrl, currentApiType, currentModelName, timeout, resolvedTaskType);
+            }
 
             for (let cIdx = 0; cIdx < concurrencyLadder.length; cIdx++) {
                 const c = concurrencyLadder[cIdx];
@@ -8099,7 +8491,9 @@
                         if (currentApiType === 'openai') {
                             const measurementPromises = [];
                             for (let i = 0; i < c; i++) {
-                                const prompt = generatePrompt(ctx, 'openai', i + 1, resolvedTaskType);
+                                const genPromptLen = getCalibratedGenerationPromptLength(ctx, promptCalibration, resolvedTaskType);
+                                const prompt = generatePrompt(genPromptLen, 'openai', i + 1, resolvedTaskType);
+                                const promptTokenEstimate = applyPromptCalibration(estimatePromptTokensForRequest(prompt, resolvedTaskType), promptCalibration);
                                 const requestBody = {
                                     model: currentModelName,
                                     messages: [
@@ -8123,7 +8517,7 @@
                                     body: JSON.stringify(requestBody)
                                 };
                                 measurementPromises.push(
-                                    executeAndMeasureRequest(apiUrl, fetchOptions, timeout, ctx, null, 0, 0)
+                                    executeAndMeasureRequest(apiUrl, fetchOptions, timeout, ctx, promptTokenEstimate, 0, 0)
                                 );
                             }
                             const results = await Promise.allSettled(measurementPromises);
@@ -8134,7 +8528,9 @@
                         } else {
                             const requests = [];
                             for (let i = 0; i < c; i++) {
-                                const prompt = generatePrompt(ctx, 'ollama', i + 1, resolvedTaskType);
+                                const genPromptLen = getCalibratedGenerationPromptLength(ctx, promptCalibration, resolvedTaskType);
+                                const prompt = generatePrompt(genPromptLen, 'ollama', i + 1, resolvedTaskType);
+                                const promptTokenEstimate = applyPromptCalibration(estimatePromptTokensForRequest(prompt, resolvedTaskType), promptCalibration);
                                 const requestBody = {
                                     model: currentModelName,
                                     messages: [
@@ -8155,7 +8551,7 @@
                                     headers: { 'Content-Type': 'application/json' },
                                     body: JSON.stringify(requestBody)
                                 };
-                                requests.push(executeAndMeasureRequest(apiUrl, fetchOptions, timeout, ctx, null, 0, 0));
+                                requests.push(executeAndMeasureRequest(apiUrl, fetchOptions, timeout, ctx, promptTokenEstimate, 0, 0));
                             }
                             const results = await Promise.allSettled(requests);
                             for (const r of results) {
@@ -8178,6 +8574,11 @@
                         // Cooldown delay after cell error to let GPU memory / KV cache settle
                         await new Promise(r => setTimeout(r, 1000));
                     } else {
+                        const avgLocalEst = concurrencyResults.reduce((s, r) => s + (r.localEstimatedPromptTokens || r.estimatedPromptTokens || 0), 0) / concurrencyResults.length;
+                        const avgActPrompt = concurrencyResults.reduce((s, r) => s + (r.actualPromptTokens || 0), 0) / concurrencyResults.length;
+                        if (avgLocalEst > 0 && avgActPrompt > 0) {
+                            promptCalibration = updatePromptCalibrationFromStep(promptCalibration, avgLocalEst, avgActPrompt, resolvedTaskType);
+                        }
                         const aggregateMetrics = calculateAggregateThroughputMetrics(concurrencyResults);
                         const decodeTps = aggregateMetrics.decodeSpeed;
                         const ttftAvg = aggregateMetrics.ttft_stats.avg;
@@ -8376,9 +8777,11 @@
             const streamResults = [];
 
             async function workerLoop(workerId) {
+                let iterCount = 0;
                 while ((performance.now() - tStart) < targetMs && isTestingRunning) {
+                    iterCount++;
                     try {
-                        const prompt = generatePrompt(promptLen, currentApiType, workerId, resolvedTaskType);
+                        const prompt = generatePrompt(promptLen, currentApiType, workerId * 10000 + iterCount, resolvedTaskType);
                         let res = null;
                         if (currentApiType === 'openai') {
                             const requestBody = {
@@ -8475,24 +8878,36 @@
             const ttftP90 = computeQuantile(ttftList, 90);
             const ttftP99 = computeQuantile(ttftList, 99);
 
-            // Total prompt tokens and prompt processing speed
+            // Total prompt tokens and prompt processing speed (use per-request prefill time, not raw queued TTFT)
             const totalPromptTokens = streamResults.reduce((sum, r) => sum + (r.actualPromptTokens || promptLen), 0);
-            const totalPrefillTimeSec = ttftList.reduce((sum, v) => sum + (v / 1000), 0);
+            const totalCachedTokens = streamResults.reduce((sum, r) => sum + Math.max(0, Math.trunc(r.cachedTokens || 0)), 0);
+            const totalUncachedPromptTokens = streamResults.reduce((sum, r) => {
+                if (Number.isFinite(r.uncachedPromptTokens)) return sum + Math.max(0, Math.trunc(r.uncachedPromptTokens));
+                const p = r.actualPromptTokens || promptLen;
+                return sum + Math.max(0, p - Math.max(0, Math.trunc(r.cachedTokens || 0)));
+            }, 0);
+            const prefillDursSec = streamResults
+                .map(r => (Number(r.serverPrefillTimeMs ?? r.prefillTimeMs ?? r.ttftMs) || 0) / 1000)
+                .filter(v => v > 0);
+            const totalPrefillTimeSec = prefillDursSec.reduce((sum, v) => sum + v, 0);
             const sustainedPrefillSpeed = totalPrefillTimeSec > 0 ? (totalPromptTokens / totalPrefillTimeSec) : (aggregateMetrics.prefillSpeed || 0);
+            const sustainedEffectivePrefillSpeed = totalPrefillTimeSec > 0 ? (totalUncachedPromptTokens / totalPrefillTimeSec) : 0;
+            const sustainedCacheHitPct = totalPromptTokens > 0 ? Number(((totalCachedTokens / totalPromptTokens) * 100).toFixed(1)) : 0;
 
-            // Active decode span & dynamic effective concurrency calculation
-            const firstTokenTimes = streamResults
-                .map(r => Number(r.firstTokenTimestamp || r.startTimestamp))
-                .filter(Number.isFinite);
-            const endTimes = streamResults
-                .map(r => Number(r.endTimestamp))
-                .filter(Number.isFinite);
-            const activeDecodeSpanSec = (firstTokenTimes.length > 0 && endTimes.length > 0 && streamResults.length > 1)
-                ? Math.max((Math.max(...endTimes) - Math.min(...firstTokenTimes)) / 1000, 0.001)
-                : (concurrency === 1 ? totalDecodeTimeSec : actualDurationSec);
+            // Use full request active span (prefill + decode) for saturation inference so inter-request
+            // prefill gaps do not falsely trigger (3/4)* saturation and under-report steady decode TPS.
+            const startTimes = streamResults.map(r => Number(r.startTimestamp)).filter(Number.isFinite);
+            const endTimes = streamResults.map(r => Number(r.endTimestamp)).filter(Number.isFinite);
+            const sumReqDurSec = streamResults.reduce((sum, r) => {
+                const s = Number(r.startTimestamp), e = Number(r.endTimestamp);
+                return (Number.isFinite(s) && Number.isFinite(e) && e > s) ? sum + (e - s) / 1000 : sum;
+            }, 0);
+            const activeSpanSec = (startTimes.length > 0 && endTimes.length > 0 && streamResults.length > 1)
+                ? Math.max((Math.max(...endTimes) - Math.min(...startTimes)) / 1000, 0.001)
+                : (concurrency === 1 ? sumReqDurSec : actualDurationSec);
 
-            const inferredParallelism = activeDecodeSpanSec > 0
-                ? Math.min(concurrency, Math.max(1, totalDecodeTimeSec / activeDecodeSpanSec))
+            const inferredParallelism = (activeSpanSec > 0 && sumReqDurSec > 0)
+                ? Math.min(concurrency, Math.max(1, sumReqDurSec / activeSpanSec))
                 : concurrency;
             const isSaturationDetected = concurrency > 1 && inferredParallelism < (concurrency * 0.80);
             const effectiveConcurrencyStr = isSaturationDetected
@@ -8509,6 +8924,9 @@
                 requestedPromptLength: promptLen,
                 prefillTimeMs: avgTtft.toFixed(2), // Individual mean TTFT (< 1-2s), NOT 30s session span!
                 prefillSpeed: sustainedPrefillSpeed.toFixed(2),
+                effectivePrefillSpeed: sustainedEffectivePrefillSpeed.toFixed(2),
+                totalCachedTokens,
+                promptCacheHitPct: sustainedCacheHitPct,
                 outputTokens: totalTokens,
                 outputTimeMs: (totalDecodeTimeSec * 1000).toFixed(2), // Pure decode duration
                 outputSpeed: sustainedTps.toFixed(2), // Pure steady decode throughput

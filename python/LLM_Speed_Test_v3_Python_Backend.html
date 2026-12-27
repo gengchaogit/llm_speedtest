@@ -4487,6 +4487,54 @@ async function executeAndMeasureRequest(apiUrl, fetchOptions, timeout, promptLen
                     ? '检测到 llama.cpp 并发 timing 统计疑似异常，本行已使用客户端本地时间戳重算。'
                     : 'llama.cpp concurrent timing looked abnormal, so this row uses client-side timestamps.', '', 0);
             }
+            if (prefillSource === 'client_prefill_serialized') {
+                addRow(labels.note, isZh
+                    ? '检测到多并发 Prefill 阶段存在串行/受限并行，已改用客户端壁钟时间作为 Prefill 耗时，避免并发虚高。'
+                    : 'Serialized or partially serialized prefill was detected under concurrency; client wall-clock duration is used to avoid inflated prefill throughput.', '', 0);
+            }
+            if (decodeSource === 'client_decode_serialized') {
+                addRow(labels.note, isZh
+                    ? '检测到多并发 Decode 阶段存在串行/受限并行，已改用客户端壁钟时间作为 Decode 耗时。'
+                    : 'Serialized or partially serialized decode was detected under concurrency; client wall-clock duration is used.', '', 0);
+            }
+            if (prefillSource === 'server_parallelism_adjusted') {
+                addRow(labels.note, isZh
+                    ? '非流式多并发缺少首 token 边界，已根据 server timing 与总壁钟时间推断的并行度修正 Prefill 耗时。'
+                    : 'Non-streaming concurrency lacks first-token boundaries; prefill duration is adjusted by inferred server parallelism.', '', 0);
+            }
+
+            const totalCachedTokens = firstFiniteNumber(local.totalCachedTokens, local.total_cached_tokens);
+            const promptCacheHitPct = firstFiniteNumber(local.promptCacheHitPct, local.prompt_cache_hit_pct);
+            const effectivePrefillSpeed = firstFiniteNumber(local.effectivePrefillSpeed, local.effective_prefill_speed);
+            const pureComputePrefillSpeed = firstFiniteNumber(local.pureComputePrefillSpeed, local.pure_compute_prefill_speed);
+            const prefillDecodeOverlapMs = firstFiniteNumber(local.prefillDecodeOverlapMs, local.prefill_decode_overlap_ms);
+            const prefillDecodeOverlapPct = firstFiniteNumber(local.prefillDecodeOverlapPct, local.prefill_decode_overlap_pct);
+            const steadyDecodeWindowMs = firstFiniteNumber(local.steadyDecodeWindowMs, local.steady_decode_window_ms);
+            const steadyDecodeSpeed = firstFiniteNumber(local.steadyDecodeSpeed, local.steady_decode_speed);
+            const prefillInferredParallelism = firstFiniteNumber(local.prefillInferredParallelism, local.prefill_inferred_parallelism);
+            const decodeInferredParallelism = firstFiniteNumber(local.decodeInferredParallelism, local.decode_inferred_parallelism);
+
+            if (totalCachedTokens !== null && totalCachedTokens > 0) {
+                addRow(isZh ? 'Prefix Cache 命中' : 'Prefix cache hit', `${formatLocalMetric(totalCachedTokens, 0)} tokens (${formatLocalMetric(promptCacheHitPct ?? 0, 1)}%)`, '', 0);
+                if (effectivePrefillSpeed !== null && effectivePrefillSpeed > 0) {
+                    addRow(isZh ? '有效新算 Prefill 吞吐' : 'Effective uncached prefill', effectivePrefillSpeed, ' tokens/s');
+                }
+            }
+            if (prefillSource === 'client_prefill_serialized' && pureComputePrefillSpeed !== null && pureComputePrefillSpeed > 0) {
+                addRow(isZh ? '纯计算 Prefill 吞吐 (server sum)' : 'Pure compute prefill (server sum)', pureComputePrefillSpeed, ' tokens/s');
+            }
+            if (prefillDecodeOverlapMs !== null && prefillDecodeOverlapMs > 0) {
+                addRow(isZh ? 'P/D 阶段重叠' : 'P/D overlap', `${formatLocalMetric(prefillDecodeOverlapMs, 1)} ms (${formatLocalMetric(prefillDecodeOverlapPct ?? 0, 1)}%)`, '', 0);
+            }
+            if (steadyDecodeSpeed !== null && steadyDecodeSpeed > 0) {
+                addRow(isZh ? '稳态 Decode 吞吐' : 'Steady decode throughput', `${formatLocalMetric(steadyDecodeSpeed, 2)} tokens/s (${formatLocalMetric(steadyDecodeWindowMs ?? 0, 0)} ms)`, '', 0);
+            }
+            if (prefillInferredParallelism !== null && prefillInferredParallelism > 0 && (configuredConcurrency === null || configuredConcurrency > 1)) {
+                addRow(isZh ? 'Prefill 推断并行度' : 'Prefill inferred parallelism', `${formatLocalMetric(prefillInferredParallelism)}/${configuredConcurrency ?? 'N/A'}`, '', 0);
+            }
+            if (decodeInferredParallelism !== null && decodeInferredParallelism > 0 && (configuredConcurrency === null || configuredConcurrency > 1)) {
+                addRow(isZh ? 'Decode 推断并行度' : 'Decode inferred parallelism', `${formatLocalMetric(decodeInferredParallelism)}/${configuredConcurrency ?? 'N/A'}`, '', 0);
+            }
 
             return `<div class="detail-section">
                 <div class="detail-section-title">${labels.section}</div>
@@ -5504,10 +5552,11 @@ async function processOllamaResponse(response, promptLength) {
                 cell.title = `并发: ${conc}, 上下文: ${ctx}\n解码吞吐: ${tps.toFixed(2)} tokens/s\n平均TTFT: ${ttftStr}\n有效并发: ${msg.effective_concurrency || `${conc}/${conc}`}`;
 
                 const activeCellTask = window.currentActiveTaskType || msg.task_type || 'general';
+                const cellPrefillSpeed = Number(msg.aggregate_prefill_speed ?? msg.avg_prefill_speed ?? 0);
                 testResultsData.push({
                     promptLength: ctx,
                     context: ctx,
-                    prefillSpeed: (msg.avg_prefill_speed || 0).toFixed(2),
+                    prefillSpeed: cellPrefillSpeed.toFixed(2),
                     outputSpeed: tps.toFixed(2),
                     prefillTimeMs: ttft.toFixed(2),
                     outputTimeMs: '1000',
@@ -7885,16 +7934,15 @@ async function processOllamaResponse(response, promptLength) {
                 // 调试：查看第一个请求的时间戳字段
                 console.log('[Debug] First detail item:', JSON.stringify(details[0], null, 2));
 
-                // Prefill: 从最早开始到最晚的first_chunk（prefill完成时间）
+                // Prefill: 从最早开始到最晚的有效首token边界（优先first_token_timestamp，避免空role chunk虚高prefill）
                 const minStartTime = Math.min(...details.map(r => r.start_timestamp));
-                // 使用first_chunk_timestamp（第一个chunk到达）而不是first_token_timestamp（第一个内容token）
-                const maxFirstChunkTime = Math.max(...details.map(r => r.first_chunk_timestamp || r.first_token_timestamp || r.end_timestamp));
+                const maxFirstChunkTime = Math.max(...details.map(r => r.first_token_timestamp || r.boundary_timestamp || r.first_chunk_timestamp || r.end_timestamp));
                 let prefillDurationSec = maxFirstChunkTime - minStartTime;
                 const totalPromptTokens = details.reduce((sum, r) => sum + r.prompt_tokens, 0);
                 let totalPrefillSpeed = prefillDurationSec > 0 ? totalPromptTokens / prefillDurationSec : 0;
 
-                // Decode: 从最早的first_chunk到最晚的end
-                const minFirstChunkTime = Math.min(...details.map(r => r.first_chunk_timestamp || r.first_token_timestamp || r.start_timestamp));
+                // Decode: 从最早的有效首token边界到最晚的end
+                const minFirstChunkTime = Math.min(...details.map(r => r.first_token_timestamp || r.boundary_timestamp || r.first_chunk_timestamp || r.start_timestamp));
                 const maxEndTime = Math.max(...details.map(r => r.end_timestamp));
                 let decodeDurationSec = maxEndTime - minFirstChunkTime;
                 const totalOutputTokens = details.reduce((sum, r) => sum + r.output_tokens, 0);
@@ -7939,6 +7987,26 @@ async function processOllamaResponse(response, promptLength) {
                 }
 
                 cells[0].textContent = resolvedPromptLength;
+                const tooltipParts = [];
+                const avgActualPrompt = Number(message.avg_prompt_tokens);
+                if (Number.isFinite(avgActualPrompt) && avgActualPrompt > 0) {
+                    tooltipParts.push(`实际 Prompt Tokens: ${Math.round(avgActualPrompt)}`);
+                }
+                if (Number(message.prompt_cache_hit_pct) > 0) {
+                    tooltipParts.push(`Prefix Cache 命中: ${Number(message.prompt_cache_hit_pct).toFixed(1)}% (有效 Prefill: ${Number(message.effective_prefill_speed || 0).toFixed(1)} t/s)`);
+                }
+                if (Number(message.pure_compute_prefill_speed) > 0 && message.aggregate_prefill_source === 'client_prefill_serialized') {
+                    tooltipParts.push(`纯计算 Prefill: ${Number(message.pure_compute_prefill_speed).toFixed(1)} t/s`);
+                }
+                if (Number(message.prefill_decode_overlap_pct) > 0) {
+                    tooltipParts.push(`P/D 重叠: ${Number(message.prefill_decode_overlap_pct).toFixed(1)}%`);
+                }
+                if (Number.isFinite(Number(message.steady_decode_speed)) && Number(message.steady_decode_speed) > 0) {
+                    tooltipParts.push(`稳态 Decode: ${Number(message.steady_decode_speed).toFixed(1)} t/s`);
+                }
+                if (tooltipParts.length > 0) {
+                    cells[0].title = tooltipParts.join('\n');
+                }
                 cells[1].textContent = avgTtftMs.toFixed(2);
                 cells[2].textContent = avgItlMean;
 
@@ -8032,6 +8100,18 @@ async function processOllamaResponse(response, promptLength) {
                     localCalculation: {
                         totalPromptTokens,
                         totalOutputTokens,
+                        totalCachedTokens: Number(message.total_cached_tokens) || 0,
+                        totalUncachedPromptTokens: Number(message.total_uncached_prompt_tokens) || 0,
+                        promptCacheHitPct: Number(message.prompt_cache_hit_pct) || 0,
+                        effectivePrefillSpeed: Number(message.effective_prefill_speed) || 0,
+                        pureComputePrefillSpeed: Number(message.pure_compute_prefill_speed) || 0,
+                        prefillDecodeOverlapMs: Number(message.prefill_decode_overlap_ms) || 0,
+                        prefillDecodeOverlapPct: Number(message.prefill_decode_overlap_pct) || 0,
+                        steadyDecodeWindowMs: Number(message.steady_decode_window_ms) || 0,
+                        steadyDecodeSpeed: message.steady_decode_speed ?? null,
+                        clientInferredParallelism: message.client_inferred_parallelism ?? null,
+                        prefillInferredParallelism: message.prefill_inferred_parallelism ?? null,
+                        decodeInferredParallelism: message.decode_inferred_parallelism ?? null,
                         localEstimatedPromptTokens: localEstimatedPromptTotal,
                         localEstimatedOutputTokens: localEstimatedOutputTotal,
                         prefillDurationMs: prefillDurationSec * 1000,
